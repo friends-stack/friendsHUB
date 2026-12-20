@@ -80,6 +80,8 @@ CREATE TABLE IF NOT EXISTS savings_members (
   name TEXT NOT NULL,
   status TEXT DEFAULT 'active',
   custom_advance_balance NUMERIC DEFAULT NULL,
+  telegram_id TEXT,
+  ping_opt_out INTEGER DEFAULT 0,
   created_at TIMESTAMP DEFAULT now()
 );
 
@@ -87,6 +89,7 @@ CREATE TABLE IF NOT EXISTS savings_members (
 CREATE TABLE IF NOT EXISTS savings_transactions (
   id BIGSERIAL PRIMARY KEY,
   member_id INTEGER NOT NULL,
+  member_name_snapshot TEXT,
   amount NUMERIC NOT NULL,
   type TEXT NOT NULL,
   notes TEXT,
@@ -99,10 +102,13 @@ CREATE TABLE IF NOT EXISTS savings_transactions (
 CREATE TABLE IF NOT EXISTS savings_weekly_records (
   id BIGSERIAL PRIMARY KEY,
   member_id INTEGER NOT NULL,
+  member_name_snapshot TEXT,
+  week_no INTEGER,
   due_date TEXT NOT NULL,
   expected_amount NUMERIC NOT NULL,
   paid_amount NUMERIC DEFAULT 0,
   status TEXT NOT NULL DEFAULT 'pending',
+  week_status TEXT NOT NULL DEFAULT 'OPEN',
   manually_marked INTEGER DEFAULT 0,
   missed_marked_at TIMESTAMP,
   paid_at TIMESTAMP,
@@ -113,6 +119,30 @@ CREATE TABLE IF NOT EXISTS savings_weekly_records (
   created_at TIMESTAMP DEFAULT now(),
   updated_at TIMESTAMP DEFAULT now(),
   UNIQUE(member_id, due_date)
+);
+
+-- 8c. Pre-Deadline Ping Log (prevents duplicate pings)
+CREATE TABLE IF NOT EXISTS ping_log (
+  id BIGSERIAL PRIMARY KEY,
+  week_id INTEGER,
+  saturday_date TEXT NOT NULL,
+  member_id INTEGER NOT NULL,
+  type TEXT NOT NULL,
+  status TEXT DEFAULT 'sent',
+  error_message TEXT,
+  sent_at TIMESTAMP DEFAULT now(),
+  UNIQUE(saturday_date, member_id, type)
+);
+
+-- 8d. One-Time Telegram Bind Codes
+CREATE TABLE IF NOT EXISTS telegram_bind_codes (
+  id BIGSERIAL PRIMARY KEY,
+  code TEXT UNIQUE NOT NULL,
+  user_id INTEGER NOT NULL,
+  member_id INTEGER,
+  expires_at TEXT NOT NULL,
+  used_at TIMESTAMP,
+  created_at TIMESTAMP DEFAULT now()
 );
 
 -- 9. Savings Configuration table
@@ -273,6 +303,8 @@ ALTER TABLE IF EXISTS memories ENABLE ROW LEVEL SECURITY;
 ALTER TABLE IF EXISTS savings_members ENABLE ROW LEVEL SECURITY;
 ALTER TABLE IF EXISTS savings_transactions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE IF EXISTS savings_weekly_records ENABLE ROW LEVEL SECURITY;
+ALTER TABLE IF EXISTS ping_log ENABLE ROW LEVEL SECURITY;
+ALTER TABLE IF EXISTS telegram_bind_codes ENABLE ROW LEVEL SECURITY;
 ALTER TABLE IF EXISTS savings_config ENABLE ROW LEVEL SECURITY;
 ALTER TABLE IF EXISTS savings_investments ENABLE ROW LEVEL SECURITY;
 ALTER TABLE IF EXISTS savings_cycles ENABLE ROW LEVEL SECURITY;

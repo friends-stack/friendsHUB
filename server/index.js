@@ -1,4 +1,6 @@
+if (!process.env.TZ) process.env.TZ = 'Africa/Addis_Ababa';
 require('dotenv').config();
+const crypto = require('crypto');
 const express = require('express');
 const http = require('http');
 const { Server } = require('socket.io');
@@ -14,6 +16,7 @@ const fs = require('fs');
 const multer = require('multer');
 const cron = require('node-cron');
 const weeklyTracker = require('./weeklyTracker');
+const pingScheduler = require('./pingScheduler');
 
 const { Pool } = require('pg');
 const Database = require('better-sqlite3');
@@ -1095,6 +1098,120 @@ app.get('/api/profile/:id', checkAuth, async (req, res) => {
   res.json(user);
 });
 
+// Telegram One-Time Bind & Pre-Deadline Reminder Preferences
+let cachedBotUsername = null;
+async function getBotUsername() {
+  if (cachedBotUsername) return cachedBotUsername;
+  if (bot) {
+    try {
+      const me = await bot.telegram.getMe();
+      if (me?.username) {
+        cachedBotUsername = me.username;
+        return cachedBotUsername;
+      }
+    } catch (e) { }
+  }
+  return null;
+}
+
+app.get('/api/telegram/bind-status', checkAuth, async (req, res) => {
+  await dbReadyPromise;
+  try {
+    const user = await db.prepare('SELECT id, email, nickname, full_name, role, telegram_id, telegram_username FROM users WHERE id = ?').get(req.user.id);
+    if (!user) return res.status(404).json({ error: 'User not found' });
+
+    const member = await weeklyTracker.resolveMemberForUser(db, user);
+    const effectiveTgId = member?.telegram_id || user.telegram_id || null;
+    const activeCode = await db.prepare(
+      'SELECT code, expires_at FROM telegram_bind_codes WHERE user_id = ? AND used_at IS NULL ORDER BY created_at DESC LIMIT 1'
+    ).get(user.id);
+
+    const validActiveCode = activeCode && new Date(activeCode.expires_at).getTime() > Date.now()
+      ? { code: activeCode.code, expires_at: activeCode.expires_at }
+      : null;
+
+    const botUsername = await getBotUsername();
+    res.json({
+      bound: Boolean(effectiveTgId),
+      telegram_id: effectiveTgId,
+      telegram_username: user.telegram_username || null,
+      member_id: member?.id || null,
+      member_name: member?.name || null,
+      ping_opt_out: Number(member?.ping_opt_out || 0) === 1,
+      active_code: validActiveCode,
+      bot_username: botUsername
+    });
+  } catch (err) {
+    console.error('Error in GET /api/telegram/bind-status:', err);
+    res.status(500).json({ error: 'Failed to load Telegram binding status.' });
+  }
+});
+
+app.post('/api/telegram/bind-code', checkAuth, async (req, res) => {
+  await dbReadyPromise;
+  try {
+    const user = await db.prepare('SELECT id, email, nickname, full_name, role FROM users WHERE id = ?').get(req.user.id);
+    if (!user) return res.status(404).json({ error: 'User not found' });
+
+    const member = await weeklyTracker.resolveMemberForUser(db, user);
+    const randomToken = crypto.randomBytes(3).toString('hex').toUpperCase();
+    const code = `FRND-${randomToken}`;
+    const expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
+
+    await db.prepare('UPDATE telegram_bind_codes SET used_at = CURRENT_TIMESTAMP WHERE user_id = ? AND used_at IS NULL').run(user.id);
+    await db.prepare(`
+      INSERT INTO telegram_bind_codes (code, user_id, member_id, expires_at)
+      VALUES (?, ?, ?, ?)
+    `).run(code, user.id, member?.id || null, expiresAt);
+
+    logAction(user.id, 'TG_BIND_CODE_GENERATED', `🔑 Generated one-time Telegram bind code (expires in 15 min)`);
+    const botUsername = await getBotUsername();
+    res.json({ success: true, code, expires_at: expiresAt, member_id: member?.id || null, bot_username: botUsername });
+  } catch (err) {
+    console.error('Error in POST /api/telegram/bind-code:', err);
+    res.status(500).json({ error: 'Failed to generate Telegram bind code.' });
+  }
+});
+
+app.put('/api/telegram/preferences', checkAuth, async (req, res) => {
+  await dbReadyPromise;
+  try {
+    const { ping_opt_out } = req.body;
+    const user = await db.prepare('SELECT id, email, nickname, full_name FROM users WHERE id = ?').get(req.user.id);
+    const member = await weeklyTracker.resolveMemberForUser(db, user);
+    if (!member) {
+      return res.status(404).json({ error: 'No associated savings member record found for this account.' });
+    }
+    const optVal = ping_opt_out ? 1 : 0;
+    await db.prepare('UPDATE savings_members SET ping_opt_out = ? WHERE id = ?').run(optVal, member.id);
+    res.json({ success: true, ping_opt_out: optVal === 1 });
+  } catch (err) {
+    console.error('Error updating Telegram preferences:', err);
+    res.status(500).json({ error: 'Failed to update notification preferences.' });
+  }
+});
+
+app.delete('/api/telegram/bind', checkAuth, async (req, res) => {
+  await dbReadyPromise;
+  try {
+    const user = await db.prepare('SELECT id, email, nickname, full_name, telegram_id FROM users WHERE id = ?').get(req.user.id);
+    const member = await weeklyTracker.resolveMemberForUser(db, user);
+    const oldTgId = member?.telegram_id || user?.telegram_id;
+    await db.prepare('UPDATE users SET telegram_id = NULL WHERE id = ?').run(req.user.id);
+    if (member) {
+      await db.prepare('UPDATE savings_members SET telegram_id = NULL WHERE id = ?').run(member.id);
+    }
+    if (oldTgId) {
+      await db.prepare('UPDATE bot_access SET user_id = NULL WHERE telegram_id = ?').run(String(oldTgId));
+    }
+    logAction(req.user.id, 'TG_ACCOUNT_UNBOUND', `🔓 Unbound Telegram link from member profile`);
+    res.json({ success: true, bound: false });
+  } catch (err) {
+    console.error('Error unbinding Telegram:', err);
+    res.status(500).json({ error: 'Failed to unbind Telegram account.' });
+  }
+});
+
 
 app.get('/api/auth/me', checkAuth, async (req, res) => {
   const isAuthorized = ['super_admin', 'admin'].includes(req.user.role) || req.user.created_by_admin === 1;
@@ -1611,10 +1728,11 @@ app.post('/api/savings/transactions', checkAuth, checkPaymentClerk, async (req, 
   const { member_id, amount, type, created_at, notes, due_date } = req.body;
   const clerkRow = await db.prepare('SELECT email, nickname FROM users WHERE id = ?').get(req.user.id);
   const confirmed_by = clerkRow?.email || req.user.email || 'Admin';
+  const member = await db.prepare('SELECT * FROM savings_members WHERE id = ?').get(member_id);
 
-  let query = 'INSERT INTO savings_transactions (member_id, amount, type, confirmed_by';
-  let valuesQuery = 'VALUES (?, ?, ?, ?';
-  const params = [member_id, amount, type, confirmed_by];
+  let query = 'INSERT INTO savings_transactions (member_id, member_name_snapshot, amount, type, confirmed_by';
+  let valuesQuery = 'VALUES (?, ?, ?, ?, ?';
+  const params = [member_id, member?.name || null, amount, type, confirmed_by];
 
   if (notes !== undefined) {
     query += ', notes';
@@ -1638,22 +1756,23 @@ app.post('/api/savings/transactions', checkAuth, checkPaymentClerk, async (req, 
   query += ') ' + valuesQuery + ')';
   const result = await db.prepare(query).run(...params);
 
-  const member = await db.prepare('SELECT * FROM savings_members WHERE id = ?').get(member_id);
   if (member) {
     const trackingConfig = await weeklyTracker.getTrackingConfig(db);
     if (type === 'missed' && normalizedDueDate) {
+      const wkNo = weeklyTracker.computeWeekNumber(normalizedDueDate, trackingConfig);
       await db.prepare(`
-        INSERT INTO savings_weekly_records (member_id, due_date, expected_amount, paid_amount, status, manually_marked, missed_tx_id, missed_marked_at, notes, updated_by)
-        VALUES (?, ?, ?, 0, 'missed', 1, ?, CURRENT_TIMESTAMP, ?, ?)
+        INSERT INTO savings_weekly_records (member_id, member_name_snapshot, week_no, due_date, expected_amount, paid_amount, status, week_status, manually_marked, missed_tx_id, missed_marked_at, notes, updated_by)
+        VALUES (?, ?, ?, ?, ?, 0, 'missed', 'OPEN', 1, ?, CURRENT_TIMESTAMP, ?, ?)
         ON CONFLICT(member_id, due_date) DO UPDATE SET
           status = 'missed',
           manually_marked = 1,
+          member_name_snapshot = COALESCE(savings_weekly_records.member_name_snapshot, excluded.member_name_snapshot),
           missed_tx_id = COALESCE(savings_weekly_records.missed_tx_id, excluded.missed_tx_id),
           missed_marked_at = COALESCE(savings_weekly_records.missed_marked_at, CURRENT_TIMESTAMP),
           notes = COALESCE(excluded.notes, savings_weekly_records.notes),
           updated_by = excluded.updated_by,
           updated_at = CURRENT_TIMESTAMP
-      `).run(member_id, normalizedDueDate, parseFloat(amount || trackingConfig.weeklyAmount), result.lastInsertRowid, notes || null, confirmed_by);
+      `).run(member_id, member.name, wkNo, normalizedDueDate, parseFloat(amount || trackingConfig.weeklyAmount), result.lastInsertRowid, notes || null, confirmed_by);
     }
     // Reconcile immediately so carry-forward, paid missed Saturdays, and advance surplus update atomically
     await weeklyTracker.reconcileAllMembers({
@@ -1767,7 +1886,7 @@ app.delete('/api/savings/transactions/:id', checkAuth, checkPaymentClerk, async 
 
 app.get('/api/savings/history', checkAuth, async (req, res) => {
   const { startDate, endDate } = req.query;
-  let query = `SELECT t.*, m.name as member_name FROM savings_transactions t LEFT JOIN savings_members m ON t.member_id = m.id`;
+  let query = `SELECT t.*, COALESCE(t.member_name_snapshot, m.name, 'Deleted Member') as member_name FROM savings_transactions t LEFT JOIN savings_members m ON t.member_id = m.id`;
   const params = [];
   if (startDate && endDate) {
     query += ` WHERE t.created_at BETWEEN ? AND ?`;
@@ -1891,9 +2010,10 @@ app.post('/api/savings/reset-cycle', checkAuth, async (req, res) => {
       JSON.stringify(snapshot)
     );
 
-    // Reset active transactions, weekly records, and archive all investments (active and completed) for brand new account zero state
+    // Reset active transactions, weekly records, ping log, and archive all investments (active and completed) for brand new account zero state
     await db.prepare('DELETE FROM savings_transactions').run();
     await db.prepare('DELETE FROM savings_weekly_records').run();
+    await db.prepare('DELETE FROM ping_log').run();
     await db.prepare("UPDATE savings_investments SET status = 'archived' WHERE status IN ('active', 'completed')").run();
     await db.prepare('UPDATE savings_members SET custom_advance_balance = NULL').run();
 
@@ -2967,18 +3087,28 @@ app.use((err, req, res, next) => {
 const PORT = process.env.PORT || 5000;
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`Server running on port ${PORT}`);
-  // Startup catch-up reconciliation so missed Saturdays are detected reliably even across restarts/sleeps
+  // Startup catch-up reconciliation + pre-deadline 11:00 PM backfill if booted between 11:00-11:50 PM EAT Saturday
   dbReadyPromise
-    .then(() => weeklyTracker.reconcileAllMembers({
-      db,
-      isPostgres,
-      force: true,
-      createMissedTransactions: true,
-      bot,
-      botNotifier,
-      logAction,
-      io
-    }))
+    .then(async () => {
+      await weeklyTracker.reconcileAllMembers({
+        db,
+        isPostgres,
+        force: true,
+        createMissedTransactions: true,
+        bot,
+        botNotifier,
+        logAction,
+        io
+      });
+      if (bot) {
+        await pingScheduler.backfillPreDeadlinePingsOnBoot({
+          db,
+          bot,
+          isPostgres,
+          logAction
+        });
+      }
+    })
     .catch(err => console.error('Startup weekly reconciliation error:', err.message));
 });
 
@@ -3028,7 +3158,45 @@ cron.schedule('0 9 * * 6', async () => {
   timezone: "Africa/Addis_Ababa"
 });
 
-// Scheduled Task 2: Saturday 11:50 PM (23:50) Addis Ababa — Automatic Missed Payment Detection & Carry-Forward
+// Scheduled Task 2: Saturday 10:30 PM (22:30) Addis Ababa — Pre-Deadline First Reminder
+cron.schedule('30 22 * * 6', async () => {
+  try {
+    await dbReadyPromise;
+    const out = await pingScheduler.runPreDeadlinePings({
+      db,
+      bot,
+      pingType: '1030',
+      isPostgres,
+      logAction
+    });
+    console.log(`Cron (22:30 Sat EAT): Sent ${out.sent?.length || 0}, skipped ${out.skipped?.length || 0}, failed ${out.failed?.length || 0}.`);
+  } catch (error) {
+    console.error('Error in Saturday 22:30 pre-deadline ping cron:', error);
+  }
+}, {
+  timezone: "Africa/Addis_Ababa"
+});
+
+// Scheduled Task 3: Saturday 11:00 PM (23:00) Addis Ababa — Pre-Deadline Final Reminder (50 min left)
+cron.schedule('0 23 * * 6', async () => {
+  try {
+    await dbReadyPromise;
+    const out = await pingScheduler.runPreDeadlinePings({
+      db,
+      bot,
+      pingType: '1100',
+      isPostgres,
+      logAction
+    });
+    console.log(`Cron (23:00 Sat EAT): Sent ${out.sent?.length || 0}, skipped ${out.skipped?.length || 0}, failed ${out.failed?.length || 0}.`);
+  } catch (error) {
+    console.error('Error in Saturday 23:00 final ping cron:', error);
+  }
+}, {
+  timezone: "Africa/Addis_Ababa"
+});
+
+// Scheduled Task 4: Saturday 11:50 PM (23:50) Addis Ababa — Automatic Missed Payment Detection & Carry-Forward
 cron.schedule('50 23 * * 6', async () => {
   try {
     await dbReadyPromise;
@@ -3042,7 +3210,7 @@ cron.schedule('50 23 * * 6', async () => {
       logAction,
       io
     });
-    console.log(`Cron (23:50 Sat): Completed automatic missed-contribution check for ${results.length} active members.`);
+    console.log(`Cron (23:50 Sat): Completed automatic missed-contribution check and closed week for ${results.length} active members.`);
   } catch (error) {
     console.error('Error in Saturday 23:50 missed-check cron job:', error);
   }

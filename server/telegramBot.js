@@ -3,12 +3,21 @@ const fs = require('fs');
 const path = require('path');
 const bcrypt = require('bcryptjs');
 const botNotifier = require('./botNotifier');
+const weeklyTracker = require('./weeklyTracker');
+const memberFeatures = require('./telegramMemberFeatures');
 
 module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR }) {
   if (!bot || !process.env.TG_TOKEN || process.env.TG_TOKEN === 'YOUR_TELEGRAM_BOT_TOKEN') {
     console.log('Telegram bot skipped (invalid or missing token).');
     return;
   }
+
+  // Strict DM-Only Privacy Middleware: NEVER leak financial amounts or run queries in groups/channels
+  bot.use(async (ctx, next) => {
+    const allowed = await memberFeatures.enforceDmPrivacy(ctx);
+    if (!allowed) return;
+    return next();
+  });
 
   // Session state cache: tgUserId -> { action: string, data?: any }
   const userStates = new Map();
@@ -45,26 +54,13 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
     return FRIENDSHIP_QUOTES[Math.floor(Math.random() * FRIENDSHIP_QUOTES.length)];
   };
 
-  // Keyboard generators
+  // Keyboard generators (persistent menu-driven UI)
   const getAdminKeyboard = (isSuperAdmin = false) => {
-    const buttons = [
-      ['📝 Post', '👥 View Messages'],
-      ['💰 Check Savings', '🏷️ Usernames']
-    ];
-    if (isSuperAdmin) {
-      buttons.push(['⚙️ Requests', '🛡️ Manage Admins']);
-    }
-    buttons.push(['📊 Financial Summary', '👤 My Identity']);
-    buttons.push([Markup.button.webApp('🌐 Open Website', WEBSITE_URL), 'ℹ️ Help']);
-    return Markup.keyboard(buttons).resize().persistent(false);
+    return memberFeatures.getAdminPersistentKeyboard(isSuperAdmin);
   };
 
   const getMemberKeyboard = () => {
-    return Markup.keyboard([
-      ['👥 View Messages', '💰 Check Savings'],
-      ['🏷️ Usernames', '👤 My Identity'],
-      [Markup.button.webApp('🌐 Open Website', WEBSITE_URL), 'ℹ️ Help']
-    ]).resize().persistent(false);
+    return memberFeatures.getMemberPersistentKeyboard();
   };
 
   const getCancelKeyboard = () => {
@@ -2477,8 +2473,112 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
   bot.command('logout', async (ctx) => {
     const tgId = ctx.from?.id?.toString();
     await db.prepare('UPDATE users SET telegram_id = NULL WHERE telegram_id = ?').run(tgId);
+    await db.prepare('UPDATE savings_members SET telegram_id = NULL WHERE telegram_id = ?').run(tgId);
     await db.prepare("UPDATE bot_access SET user_id = NULL WHERE telegram_id = ?").run(tgId);
     ctx.reply('🔓 You have unlinked your Telegram account from the platform.');
+  });
+
+  // ==========================================
+  // MENU-DRIVEN MEMBER SELF-SERVICE & PDF/CSV STATEMENTS
+  // ==========================================
+  const resolveBoundForCtx = async (ctx) => {
+    const profile = await getTelegramProfile(ctx);
+    const tgId = ctx.from?.id?.toString();
+    const bound = tgId ? await weeklyTracker.resolveBoundMemberByTelegramId(db, tgId) : null;
+    const keyboard = getMainKeyboard(profile);
+    return { profile, bound, keyboard };
+  };
+
+  bot.hears(['💰 My Balance', 'My Balance'], async (ctx) => {
+    const { bound, keyboard } = await resolveBoundForCtx(ctx);
+    await memberFeatures.handleMyBalance(ctx, { db, bound, keyboard });
+  });
+
+  bot.hears(['📊 My Status', 'My Status'], async (ctx) => {
+    const { bound, keyboard } = await resolveBoundForCtx(ctx);
+    await memberFeatures.handleMyStatus(ctx, { db, bound, keyboard });
+  });
+
+  bot.hears(['📄 My Statement', 'My Statement'], async (ctx) => {
+    const { profile, bound, keyboard } = await resolveBoundForCtx(ctx);
+    await memberFeatures.handleSendStatement(ctx, {
+      db,
+      bound,
+      profile,
+      format: 'pdf',
+      rangeType: 'month',
+      showSubmenu: true,
+      keyboard
+    });
+  });
+
+  bot.hears(['📅 This Month', 'This Month'], async (ctx) => {
+    const { profile, bound, keyboard } = await resolveBoundForCtx(ctx);
+    await memberFeatures.handleSendStatement(ctx, {
+      db, bound, profile, format: 'pdf', rangeType: 'month', showSubmenu: false, keyboard
+    });
+  });
+
+  bot.hears(['📆 This Year', 'This Year'], async (ctx) => {
+    const { profile, bound, keyboard } = await resolveBoundForCtx(ctx);
+    await memberFeatures.handleSendStatement(ctx, {
+      db, bound, profile, format: 'pdf', rangeType: 'year', showSubmenu: false, keyboard
+    });
+  });
+
+  bot.hears(['🗂️ Full History', 'Full History'], async (ctx) => {
+    const { profile, bound, keyboard } = await resolveBoundForCtx(ctx);
+    await memberFeatures.handleSendStatement(ctx, {
+      db, bound, profile, format: 'pdf', rangeType: 'full', showSubmenu: false, keyboard
+    });
+  });
+
+  bot.hears(['⬇ CSV', 'CSV'], async (ctx) => {
+    const { profile, bound, keyboard } = await resolveBoundForCtx(ctx);
+    await memberFeatures.handleSendStatement(ctx, {
+      db, bound, profile, format: 'csv', rangeType: 'month', showSubmenu: false, keyboard
+    });
+  });
+
+  // Statement Range / Archived / Admin-Member Callbacks
+  bot.action(/^stmt_(pdf|csv)_(month|year|full|cycle)_([^_]+)(?:_(\d+))?$/, async (ctx) => {
+    const [, format, rangeType, reqMemberId, cycleId] = ctx.match;
+    const { profile, bound, keyboard } = await resolveBoundForCtx(ctx);
+    if (ctx.callbackQuery) {
+      await ctx.answerCbQuery(`Generating ${format.toUpperCase()}...`).catch(() => { });
+    }
+    await memberFeatures.handleSendStatement(ctx, {
+      db,
+      bound,
+      profile,
+      format,
+      rangeType,
+      cycleId: cycleId ? Number(cycleId) : null,
+      requestedMemberId: reqMemberId,
+      showSubmenu: false,
+      keyboard
+    });
+  });
+
+  bot.action('stmt_admin_members', async (ctx) => {
+    const { profile } = await resolveBoundForCtx(ctx);
+    if (!profile?.isAdmin) {
+      return ctx.answerCbQuery('⛔ Admins only: you can only download your own statement.', { show_alert: true });
+    }
+    await ctx.answerCbQuery();
+    const members = await weeklyTracker.getActiveSavingsMembers(db);
+    const buttons = members.map(m => [
+      Markup.button.callback(`📄 ${m.name} (Full PDF)`, `stmt_pdf_full_${m.id}`),
+      Markup.button.callback(`⬇ CSV`, `stmt_csv_full_${m.id}`)
+    ]);
+    buttons.push([
+      Markup.button.callback('📊 Group Combined (Full PDF)', 'stmt_pdf_full_group'),
+      Markup.button.callback('⬇ Group CSV', 'stmt_csv_full_group')
+    ]);
+    return ctx.reply(
+      `👥 <b>Admin Statement Picker</b>\nSelect any single member or full group statement:`,
+      { parse_mode: 'HTML', ...Markup.inlineKeyboard(buttons) }
+    );
   });
 
   // Menu command: /menu or /keyboard
@@ -2493,48 +2593,11 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
   // Help command & button handler
   const handleHelp = async (ctx) => {
     const profile = await getTelegramProfile(ctx);
-    if (!profile.canView) {
-      return ctx.reply('🔒 Access Denied: You must be approved by the Super Admin to use this bot.', getMainKeyboard(profile));
-    }
-
-    if (profile.isAdmin) {
-      ctx.reply(
-        `🛠️ <b>F.R.I.E.N.D.S Admin Bot Help</b>\n\n` +
-        `<b>Posting Options:</b>\n` +
-        `• <b>💬 Post to Chat</b> - Tap button and type your message\n` +
-        `• <b>📢 Announcement</b> - Broadcast official pinned announcement\n` +
-        `• <b>🖼️ Post to Gallery</b> - Send photo with caption\n` +
-        `• <b>/post &lt;text&gt;</b> - Instant post via command\n\n` +
-        `<b>Monitoring:</b>\n` +
-        `• <b>👥 View Messages</b> - Recent chat history\n` +
-        `• <b>💰 Check Savings</b> - Working Capital & Remaining Money\n` +
-        `• <b>📊 Financial Summary</b> - Cumulative totals & financial overview\n` +
-        `• <b>🏷️ Usernames</b> - Platform member & admin usernames\n` +
-        `• <b>👤 My Identity</b> - Check your active permissions\n` +
-        `• <b>🌐 Open Website</b> - Launch official FriendsHUB website\n` +
-        (profile.isSuperAdmin ? `• <b>⚙️ Access Requests</b> - Review and approve new users\n• <b>🛡️ Manage Admins</b> - Manage admin roles and privileges\n` : '') +
-        `\nAll buttons are accessible directly from your menu keyboard below.`,
-        {
-          parse_mode: 'HTML',
-          ...getAdminKeyboard(profile.isSuperAdmin)
-        }
-      );
-    } else {
-      ctx.reply(
-        `ℹ️ <b>F.R.I.E.N.D.S Member Bot Help</b>\n\n` +
-        `You have <b>View-Only</b> permission.\n\n` +
-        `• <b>👥 View Messages</b> - Read community chat messages\n` +
-        `• <b>💰 Check Savings</b> - View savings & investment pool\n` +
-        `• <b>🏷️ Usernames</b> - Platform member directory\n` +
-        `• <b>👤 My Identity</b> - Check your account details\n` +
-        `• <b>🌐 Open Website</b> - Launch official FriendsHUB website\n\n` +
-        `<i>Note: Only Admins and Super Admin can publish posts.</i>`,
-        {
-          parse_mode: 'HTML',
-          ...getMemberKeyboard()
-        }
-      );
-    }
+    return memberFeatures.handleMemberHelp(ctx, {
+      isAdmin: Boolean(profile?.isAdmin),
+      isSuperAdmin: Boolean(profile?.isSuperAdmin),
+      keyboard: getMainKeyboard(profile)
+    });
   };
 
   bot.help(handleHelp);
@@ -2546,15 +2609,19 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
     const text = ctx.message.text.trim();
     if (text.startsWith('/')) return; // Handled by command dispatchers
 
+    // Step 0: Check if message is a One-Time Profile Bind Code (works even before approval!)
+    const bindAttempt = await memberFeatures.tryRedeemBindCode({ db, ctx, text, logAction });
+    if (bindAttempt.handled) return;
+
     const profile = await getTelegramProfile(ctx);
     const tgId = ctx.from.id.toString();
 
-    // Block unapproved / pending users from any interaction
+    // Block unapproved / pending users from any other interaction -> prompt to bind first
     if (!profile.canView) {
       if (profile.isPending) {
-        return ctx.reply('⏳ Your access request is pending Super Admin review. You will be notified once approved.');
+        return memberFeatures.promptBindFirst(ctx);
       }
-      return ctx.reply('🔒 Access Denied: You must be approved by the Super Admin to interact with this bot.');
+      return memberFeatures.promptBindFirst(ctx);
     }
 
     // Check conversation state

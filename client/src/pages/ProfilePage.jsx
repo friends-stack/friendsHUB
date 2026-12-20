@@ -5,7 +5,8 @@ import { motion } from 'framer-motion';
 import { 
   User, Mail, Phone, Calendar, MapPin, 
   Edit2, Camera, ArrowLeft, Heart, MessageSquare,
-  Globe, Send as SendIcon, CheckCircle, Star, Utensils, Coffee, Users, Home
+  Globe, Send as SendIcon, CheckCircle, Star, Utensils, Coffee, Users, Home,
+  Copy, RefreshCw, Key, Bell
 } from 'lucide-react';
 import { AnimatePresence } from 'framer-motion';
 import VerifiedBadge from '../components/VerifiedBadge';
@@ -48,10 +49,84 @@ const ProfilePage = ({ currentUser, userId, previewUser, onProfileUpdate, onBack
   const [lightBox, setLightBox] = useState({ isOpen: false, url: '' });
   const [toastMessage, setToastMessage] = useState('');
   const [imageError, setImageError] = useState(false);
+  const [tgBind, setTgBind] = useState({
+    loading: false,
+    bound: false,
+    telegram_id: null,
+    ping_opt_out: false,
+    active_code: null,
+    bot_username: null
+  });
+  const [tgCodeBusy, setTgCodeBusy] = useState(false);
 
   const showToast = (msg) => {
     setToastMessage(msg);
     setTimeout(() => setToastMessage(''), 3500);
+  };
+
+  const fetchTelegramBindStatus = async () => {
+    if (!isSelf) return;
+    try {
+      const token = localStorage.getItem('token');
+      if (!token) return;
+      const { data } = await axios.get('/api/telegram/bind-status', {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      if (data) setTgBind({ ...data, loading: false });
+    } catch (e) { }
+  };
+
+  const handleGenerateBindCode = async () => {
+    try {
+      setTgCodeBusy(true);
+      const { data } = await axios.post('/api/telegram/bind-code', {}, {
+        headers: { Authorization: `Bearer ${localStorage.getItem('token')}` }
+      });
+      setTgBind(prev => ({
+        ...prev,
+        active_code: { code: data.code, expires_at: data.expires_at },
+        bot_username: data.bot_username || prev.bot_username
+      }));
+      showToast('🔑 One-time Telegram bind code generated!');
+    } catch (err) {
+      showToast('❌ Failed to generate bind code: ' + (err.response?.data?.error || err.message));
+    } finally {
+      setTgCodeBusy(false);
+    }
+  };
+
+  const handleCopyBindCode = async (codeText) => {
+    try {
+      await navigator.clipboard.writeText(codeText);
+      showToast('📋 Bind code copied! Paste it in DM to our Telegram bot.');
+    } catch {
+      showToast(`Code: ${codeText}`);
+    }
+  };
+
+  const handleTogglePingOptOut = async () => {
+    const nextOptOut = !tgBind.ping_opt_out;
+    try {
+      await axios.put('/api/telegram/preferences', { ping_opt_out: nextOptOut }, {
+        headers: { Authorization: `Bearer ${localStorage.getItem('token')}` }
+      });
+      setTgBind(prev => ({ ...prev, ping_opt_out: nextOptOut }));
+      showToast(nextOptOut ? '🔕 Saturday pre-deadline reminders muted.' : '🔔 Saturday pre-deadline reminders enabled.');
+    } catch (err) {
+      showToast('❌ Could not update reminder preference');
+    }
+  };
+
+  const handleUnbindTelegram = async () => {
+    try {
+      await axios.delete('/api/telegram/bind', {
+        headers: { Authorization: `Bearer ${localStorage.getItem('token')}` }
+      });
+      setTgBind(prev => ({ ...prev, bound: false, telegram_id: null, active_code: null }));
+      showToast('🔓 Telegram unlinked. Generate a new code whenever ready.');
+    } catch (err) {
+      showToast('❌ Could not unbind Telegram');
+    }
   };
 
   // Only reset edit mode and clear errors if navigating to a different profile ID
@@ -71,6 +146,7 @@ const ProfilePage = ({ currentUser, userId, previewUser, onProfileUpdate, onBack
       }
     }
     fetchProfile();
+    if (isSelf) fetchTelegramBindStatus();
   }, [id]);
 
   const fetchProfile = async () => {
@@ -270,6 +346,176 @@ const ProfilePage = ({ currentUser, userId, previewUser, onProfileUpdate, onBack
 
   const isOwnProfile = Number(currentUser?.id) === Number(activeProfile.id);
   const isRestrictedUser = currentUser?.role === 'user';
+
+  const renderTelegramBindCard = () => {
+    if (!isOwnProfile) return null;
+    const codeObj = tgBind.active_code;
+    return (
+      <div style={{
+        background: 'white',
+        borderRadius: '18px',
+        border: '1px solid #e2e8f0',
+        overflow: 'hidden',
+        boxShadow: '0 2px 8px rgba(0,0,0,0.03)'
+      }}>
+        <div style={{
+          background: 'linear-gradient(90deg, #0284c7 0%, #0ea5e9 100%)',
+          padding: '0.55rem 0.95rem',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          color: 'white',
+          fontWeight: 800,
+          fontSize: '0.88rem'
+        }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
+            <SendIcon size={16} color="white" />
+            <span>Telegram Bot Link &amp; Reminders</span>
+          </div>
+          <span style={{
+            fontSize: '0.68rem',
+            fontWeight: 800,
+            padding: '0.15rem 0.55rem',
+            borderRadius: '999px',
+            background: tgBind.bound ? '#dcfce7' : '#fef3c7',
+            color: tgBind.bound ? '#15803d' : '#92400e'
+          }}>
+            {tgBind.bound ? 'BOUND ✓' : 'UNBOUND'}
+          </span>
+        </div>
+
+        <div style={{ padding: '0.9rem 0.95rem', display: 'flex', flexDirection: 'column', gap: '0.7rem' }}>
+          <div style={{ fontSize: '0.78rem', color: '#475569', lineHeight: 1.45 }}>
+            {tgBind.bound ? (
+              <>
+                Linked to Telegram ID <strong style={{ color: '#0f172a' }}>{tgBind.telegram_id}</strong>.
+                Send buttons in DM to view balances, check status, and download PDF/CSV statements.
+              </>
+            ) : (
+              <>
+                Generate a one-time bind code below and send it in a <strong>private DM</strong> to our Telegram bot
+                {tgBind.bot_username ? <> (<a href={`https://t.me/${tgBind.bot_username}`} target="_blank" rel="noreferrer" style={{ color: '#0284c7', fontWeight: 700 }}>@{tgBind.bot_username}</a>)</> : ''}.
+              </>
+            )}
+          </div>
+
+          {codeObj && codeObj.code && (
+            <div style={{
+              background: '#f0f9ff',
+              border: '1.5px dashed #38bdf8',
+              borderRadius: '14px',
+              padding: '0.7rem 0.85rem',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: '0.5rem',
+              flexWrap: 'wrap'
+            }}>
+              <div>
+                <div style={{ fontSize: '0.66rem', fontWeight: 800, color: '#0369a1', textTransform: 'uppercase' }}>
+                  One-Time Bind Code (Expires in 15 min)
+                </div>
+                <div style={{ fontSize: '1.15rem', fontWeight: 900, letterSpacing: '0.08em', color: '#0f172a', fontFamily: 'monospace', marginTop: '0.1rem' }}>
+                  {codeObj.code}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => handleCopyBindCode(codeObj.code)}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '0.35rem',
+                  padding: '0.45rem 0.8rem',
+                  borderRadius: '10px',
+                  background: '#0284c7',
+                  color: 'white',
+                  border: 'none',
+                  fontSize: '0.76rem',
+                  fontWeight: 700,
+                  cursor: 'pointer'
+                }}
+              >
+                <Copy size={13} /> Copy Code
+              </button>
+            </div>
+          )}
+
+          <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              disabled={tgCodeBusy}
+              onClick={handleGenerateBindCode}
+              style={{
+                flex: '1 1 180px',
+                display: 'inline-flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: '0.4rem',
+                padding: '0.55rem 0.9rem',
+                borderRadius: '12px',
+                background: '#0f172a',
+                color: 'white',
+                border: 'none',
+                fontSize: '0.78rem',
+                fontWeight: 700,
+                cursor: tgCodeBusy ? 'not-allowed' : 'pointer'
+              }}
+            >
+              {tgCodeBusy ? <RefreshCw size={14} /> : <Key size={14} />}
+              <span>{codeObj ? 'Regenerate Bind Code' : 'Generate Telegram Bind Code'}</span>
+            </button>
+
+            {tgBind.bound && (
+              <button
+                type="button"
+                onClick={handleUnbindTelegram}
+                style={{
+                  padding: '0.55rem 0.85rem',
+                  borderRadius: '12px',
+                  background: '#fef2f2',
+                  color: '#dc2626',
+                  border: '1px solid #fecaca',
+                  fontSize: '0.76rem',
+                  fontWeight: 700,
+                  cursor: 'pointer'
+                }}
+              >
+                Unbind
+              </button>
+            )}
+          </div>
+
+          {tgBind.member_id && (
+            <label style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: '0.5rem',
+              padding: '0.55rem 0.75rem',
+              borderRadius: '12px',
+              background: '#f8fafc',
+              border: '1px solid #e2e8f0',
+              fontSize: '0.76rem',
+              color: '#334155',
+              cursor: 'pointer'
+            }}>
+              <span style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', fontWeight: 600 }}>
+                <Bell size={14} color="#0284c7" />
+                Saturday 10:30 PM &amp; 11:00 PM EAT Reminders
+              </span>
+              <input
+                type="checkbox"
+                checked={!tgBind.ping_opt_out}
+                onChange={handleTogglePingOptOut}
+                style={{ width: '16px', height: '16px', accentColor: '#0284c7' }}
+              />
+            </label>
+          )}
+        </div>
+      </div>
+    );
+  };
 
   return (
     <div style={{ minHeight: '100vh', background: '#f8fafc', fontFamily: "'Inter', sans-serif" }}>
@@ -762,6 +1008,9 @@ const ProfilePage = ({ currentUser, userId, previewUser, onProfileUpdate, onBack
                 </div>
               </div>
             )}
+
+            {/* Telegram One-Time Bind & Reminder Card */}
+            {renderTelegramBindCard()}
 
             {/* Personal Identity Overview Card */}
             <div
@@ -1338,17 +1587,20 @@ const ProfilePage = ({ currentUser, userId, previewUser, onProfileUpdate, onBack
                 </div>
               </div>
             ) : (
-              <div style={{ background: 'white', borderRadius: '16px', padding: '2rem', boxShadow: '0 1px 3px rgba(0,0,0,0.1)' }}>
-                <h3 style={{ marginBottom: '1.5rem' }}>Personal Identity Overview</h3>
-                <div style={{ textAlign: 'center', padding: '2rem', color: '#64748b' }}>
-                   <p style={{ margin: '0 0 1rem' }}>This is your public identity visible to all friends, admins, and founders.</p>
-                   <button 
-                     onClick={() => setIsEditing(true)} 
-                     className="btn-primary" 
-                     style={{ padding: '0.6rem 1.5rem', fontSize: '0.9rem' }}
-                   >
-                     <Edit2 size={15} style={{ marginRight: '0.4rem', verticalAlign: 'middle' }} /> Update My Details
-                   </button>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>
+                {renderTelegramBindCard()}
+                <div style={{ background: 'white', borderRadius: '16px', padding: '2rem', boxShadow: '0 1px 3px rgba(0,0,0,0.1)' }}>
+                  <h3 style={{ marginBottom: '1.5rem' }}>Personal Identity Overview</h3>
+                  <div style={{ textAlign: 'center', padding: '2rem', color: '#64748b' }}>
+                     <p style={{ margin: '0 0 1rem' }}>This is your public identity visible to all friends, admins, and founders.</p>
+                     <button 
+                       onClick={() => setIsEditing(true)} 
+                       className="btn-primary" 
+                       style={{ padding: '0.6rem 1.5rem', fontSize: '0.9rem' }}
+                     >
+                       <Edit2 size={15} style={{ marginRight: '0.4rem', verticalAlign: 'middle' }} /> Update My Details
+                     </button>
+                  </div>
                 </div>
               </div>
             )}

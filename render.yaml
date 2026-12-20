@@ -8,6 +8,8 @@ services:
     envVars:
       - key: NODE_ENV
         value: production
+      - key: TZ
+        value: Africa/Addis_Ababa
       - key: SUPABASE_URL
         value: https://edewgfzcthbjpgwzoqwh.supabase.co
       - key: SUPABASE_SERVICE_ROLE_KEY

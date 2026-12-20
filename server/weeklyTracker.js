@@ -157,10 +157,13 @@ async function ensureWeeklyTrackingSchema(db, { isPostgres = false, now = new Da
     CREATE TABLE IF NOT EXISTS savings_weekly_records (
       id BIGSERIAL PRIMARY KEY,
       member_id INTEGER NOT NULL,
+      member_name_snapshot TEXT,
+      week_no INTEGER,
       due_date TEXT NOT NULL,
       expected_amount NUMERIC NOT NULL,
       paid_amount NUMERIC DEFAULT 0,
       status TEXT NOT NULL DEFAULT 'pending',
+      week_status TEXT NOT NULL DEFAULT 'OPEN',
       manually_marked INTEGER DEFAULT 0,
       missed_marked_at TIMESTAMP,
       paid_at TIMESTAMP,
@@ -174,15 +177,65 @@ async function ensureWeeklyTrackingSchema(db, { isPostgres = false, now = new Da
     )
   `);
 
-  try {
-    await db.exec(`ALTER TABLE savings_transactions ADD COLUMN IF NOT EXISTS due_date TEXT`);
-  } catch (e) { }
+  await db.exec(`
+    CREATE TABLE IF NOT EXISTS ping_log (
+      id BIGSERIAL PRIMARY KEY,
+      week_id INTEGER,
+      saturday_date TEXT NOT NULL,
+      member_id INTEGER NOT NULL,
+      type TEXT NOT NULL,
+      status TEXT DEFAULT 'sent',
+      error_message TEXT,
+      sent_at TIMESTAMP DEFAULT now(),
+      UNIQUE(saturday_date, member_id, type)
+    )
+  `);
+
+  await db.exec(`
+    CREATE TABLE IF NOT EXISTS telegram_bind_codes (
+      id BIGSERIAL PRIMARY KEY,
+      code TEXT UNIQUE NOT NULL,
+      user_id INTEGER NOT NULL,
+      member_id INTEGER,
+      expires_at TEXT NOT NULL,
+      used_at TIMESTAMP,
+      created_at TIMESTAMP DEFAULT now()
+    )
+  `);
+
+  const alterColumns = [
+    'ALTER TABLE savings_transactions ADD COLUMN IF NOT EXISTS due_date TEXT',
+    'ALTER TABLE savings_transactions ADD COLUMN IF NOT EXISTS member_name_snapshot TEXT',
+    'ALTER TABLE savings_weekly_records ADD COLUMN IF NOT EXISTS member_name_snapshot TEXT',
+    'ALTER TABLE savings_weekly_records ADD COLUMN IF NOT EXISTS week_no INTEGER',
+    "ALTER TABLE savings_weekly_records ADD COLUMN IF NOT EXISTS week_status TEXT DEFAULT 'OPEN'",
+    'ALTER TABLE savings_members ADD COLUMN IF NOT EXISTS telegram_id TEXT',
+    'ALTER TABLE savings_members ADD COLUMN IF NOT EXISTS ping_opt_out INTEGER DEFAULT 0'
+  ];
+  for (const sql of alterColumns) {
+    try { await db.exec(sql); } catch (e) { }
+  }
 
   if (isPostgres) {
     try {
       await db.exec(`ALTER TABLE IF EXISTS savings_weekly_records ENABLE ROW LEVEL SECURITY`);
+      await db.exec(`ALTER TABLE IF EXISTS ping_log ENABLE ROW LEVEL SECURITY`);
+      await db.exec(`ALTER TABLE IF EXISTS telegram_bind_codes ENABLE ROW LEVEL SECURITY`);
     } catch (e) { }
   }
+
+  // Backfill member_name_snapshot on existing rows that lack one (one-time safe update)
+  try {
+    const snapDone = await getSetting(db, 'member_snapshots_backfilled_v1');
+    if (snapDone !== 'true') {
+      const mList = await db.prepare('SELECT id, name FROM savings_members').all();
+      for (const m of mList) {
+        await db.prepare('UPDATE savings_transactions SET member_name_snapshot = ? WHERE member_id = ? AND member_name_snapshot IS NULL').run(m.name, m.id);
+        await db.prepare('UPDATE savings_weekly_records SET member_name_snapshot = ? WHERE member_id = ? AND member_name_snapshot IS NULL').run(m.name, m.id);
+      }
+      await setSetting(db, 'member_snapshots_backfilled_v1', 'true');
+    }
+  } catch (e) { }
 
   // Initialize tracking baseline settings once if missing
   const existingStart = await getSetting(db, 'weekly_tracking_start_date');
@@ -226,12 +279,76 @@ async function getTrackingConfig(db, now = new Date()) {
   };
 }
 
+function computeWeekNumber(satDateStr, trackingConfig) {
+  if (!satDateStr) return 1;
+  const originStr = trackingConfig?.baselineCutoffDate === DEFAULT_BASELINE_CUTOFF_DATE
+    ? '2025-12-20'
+    : (trackingConfig?.startSat || satDateStr);
+  const [y1, m1, d1] = originStr.split('-').map(n => parseInt(n, 10));
+  const [y2, m2, d2] = satDateStr.split('-').map(n => parseInt(n, 10));
+  const ms1 = Date.UTC(y1, m1 - 1, d1);
+  const ms2 = Date.UTC(y2, m2 - 1, d2);
+  if (ms2 < ms1) return 1;
+  return Math.floor((ms2 - ms1) / (7 * 86400000)) + 1;
+}
+
+function matchUserRecordToMember(user, members) {
+  if (!user || !Array.isArray(members)) return null;
+  const uFull = (user.full_name || '').toLowerCase().replace(/\s+/g, '');
+  const uNick = (user.nickname || '').toLowerCase().replace(/\s+/g, '');
+  const uEmailPrefix = (user.email || '').toLowerCase().split('@')[0];
+
+  return members.find(m => {
+    const mName = (m.name || '').toLowerCase().replace(/\s+/g, '');
+    const mRaw = (m.name || '').toLowerCase();
+    const mFirst = mRaw.split(' ')[0];
+    return (
+      (uFull && mName === uFull) ||
+      (uNick && mName === uNick) ||
+      (user.full_name && mRaw.includes(user.full_name.toLowerCase())) ||
+      (user.nickname && mRaw.includes(user.nickname.toLowerCase())) ||
+      (uEmailPrefix && mFirst && uEmailPrefix.startsWith(mFirst))
+    );
+  }) || null;
+}
+
+async function resolveMemberForUser(db, user) {
+  if (!user) return null;
+  const members = await db.prepare('SELECT * FROM savings_members ORDER BY id ASC').all();
+  return matchUserRecordToMember(user, members);
+}
+
+/**
+ * Strictly resolve a bound member by their Telegram ID.
+ * Checks savings_members.telegram_id directly, and if a bound web user matches
+ * via users.telegram_id, links savings_members.telegram_id once cleanly.
+ */
+async function resolveBoundMemberByTelegramId(db, tgId) {
+  if (!tgId) return null;
+  const strId = String(tgId).trim();
+  if (!strId) return null;
+
+  let member = await db.prepare('SELECT * FROM savings_members WHERE telegram_id = ?').get(strId);
+  let user = await db.prepare('SELECT * FROM users WHERE telegram_id = ?').get(strId);
+
+  if (!member && user) {
+    member = await resolveMemberForUser(db, user);
+    if (member) {
+      await db.prepare('UPDATE savings_members SET telegram_id = ? WHERE id = ?').run(strId, member.id);
+      member.telegram_id = strId;
+    }
+  }
+
+  if (!member) return null;
+  return { member, user: user || null };
+}
+
 /**
  * Resolve which active members belong to savings (consistent with GET /api/savings/members).
  */
 async function getActiveSavingsMembers(db) {
   const members = await db.prepare('SELECT * FROM savings_members ORDER BY name ASC').all();
-  const users = await db.prepare('SELECT id, nickname, full_name, email, role, status FROM users').all();
+  const users = await db.prepare('SELECT id, nickname, full_name, email, role, status, telegram_id FROM users').all();
   const active = [];
   for (const m of members) {
     if (m.status === 'deleted' || m.status === 'inactive') continue;
@@ -246,6 +363,10 @@ async function getActiveSavingsMembers(db) {
     );
     if (matchedUser && ['admin', 'super_admin'].includes(matchedUser.role)) {
       m.role = matchedUser.role;
+      m.user_id = matchedUser.id;
+      if (!m.telegram_id && matchedUser.telegram_id) {
+        m.telegram_id = matchedUser.telegram_id;
+      }
       active.push(m);
     }
   }
@@ -291,11 +412,12 @@ async function reconcileMemberWeekly({
   // Ensure every due/in-progress Saturday <= today has a weekly tracking record (starts 'pending')
   for (const sat of dueSaturdays) {
     if (!existingByDate.has(sat)) {
+      const wkNo = computeWeekNumber(sat, trackingConfig);
       await db.prepare(`
-        INSERT INTO savings_weekly_records (member_id, due_date, expected_amount, paid_amount, status, manually_marked)
-        VALUES (?, ?, ?, 0, 'pending', 0)
+        INSERT INTO savings_weekly_records (member_id, member_name_snapshot, week_no, due_date, expected_amount, paid_amount, status, week_status, manually_marked)
+        VALUES (?, ?, ?, ?, ?, 0, 'pending', 'OPEN', 0)
         ON CONFLICT(member_id, due_date) DO NOTHING
-      `).run(member.id, sat, weeklyAmount);
+      `).run(member.id, member.name, wkNo, sat, weeklyAmount);
     }
   }
 
@@ -411,9 +533,9 @@ async function reconcileMemberWeekly({
       if (createMissedTransactions && !wasAlreadyMissed && !nextMissedTxId) {
         const missedNote = `⏰ Auto-marked MISSED for Saturday ${r.due_date} (unpaid by 11:50 PM)`;
         const txRes = await db.prepare(`
-          INSERT INTO savings_transactions (member_id, amount, type, notes, confirmed_by, due_date)
-          VALUES (?, ?, 'missed', ?, 'system', ?)
-        `).run(member.id, remaining, missedNote, r.due_date);
+          INSERT INTO savings_transactions (member_id, member_name_snapshot, amount, type, notes, confirmed_by, due_date)
+          VALUES (?, ?, ?, 'missed', ?, 'system', ?)
+        `).run(member.id, member.name, remaining, missedNote, r.due_date);
         nextMissedTxId = txRes.lastInsertRowid;
         newlyMissedAlerts.push({
           dueDate: r.due_date,
@@ -426,16 +548,25 @@ async function reconcileMemberWeekly({
       nextStatus = allocated > 0 ? 'partial' : 'pending';
     }
 
+    const expectedWeekNo = r.week_no || computeWeekNumber(r.due_date, trackingConfig);
+    const nextWeekStatus = (r.week_status === 'ARCHIVED') ? 'ARCHIVED' : (closed ? 'CLOSED' : 'OPEN');
+
     if (
       parseFloat(r.paid_amount || 0) !== allocated ||
       r.status !== nextStatus ||
       Number(r.manually_marked || 0) !== nextManual ||
-      (r.missed_tx_id || null) !== (nextMissedTxId || null)
+      (r.missed_tx_id || null) !== (nextMissedTxId || null) ||
+      r.week_status !== nextWeekStatus ||
+      Number(r.week_no || 0) !== expectedWeekNo ||
+      !r.member_name_snapshot
     ) {
       await db.prepare(`
         UPDATE savings_weekly_records
         SET paid_amount = ?,
             status = ?,
+            week_status = ?,
+            week_no = ?,
+            member_name_snapshot = COALESCE(member_name_snapshot, ?),
             manually_marked = ?,
             missed_tx_id = ?,
             missed_marked_at = COALESCE(missed_marked_at, ?),
@@ -445,6 +576,9 @@ async function reconcileMemberWeekly({
       `).run(
         allocated,
         nextStatus,
+        nextWeekStatus,
+        expectedWeekNo,
+        member.name,
         nextManual,
         nextMissedTxId || null,
         nextStatus === 'missed' ? (nextMissedAt || new Date().toISOString()) : null,
@@ -456,11 +590,14 @@ async function reconcileMemberWeekly({
     enrichedRecords.push({
       id: r.id,
       member_id: r.member_id,
+      member_name_snapshot: r.member_name_snapshot || member.name,
+      week_no: expectedWeekNo,
       due_date: r.due_date,
       expected_amount: expected,
       paid_amount: allocated,
       remaining_amount: remaining,
       status: nextStatus,
+      week_status: nextWeekStatus,
       manually_marked: nextManual === 1,
       missed_marked_at: nextMissedAt,
       paid_at: nextPaidAt,
@@ -546,6 +683,11 @@ async function reconcileMemberWeekly({
     current_saturday_date: nextSatDate,
     current_saturday_status: currentSaturdayStatus,
     current_saturday_remaining: currentSaturdayRemaining,
+    current_saturday_week_id: currentSatRecord?.id || null,
+    current_saturday_week_no: currentSatRecord?.week_no || computeWeekNumber(nextSatDate, trackingConfig),
+    current_saturday_week_status: currentSatRecord?.week_status || (isSaturdayClosed(nextSatDate, nowParts) ? 'CLOSED' : 'OPEN'),
+    current_saturday_paid: currentSatRecord ? currentSatRecord.paid_amount : Math.min(weeklyAmount, surplusAmount),
+    current_saturday_expected: currentSatRecord ? currentSatRecord.expected_amount : weeklyAmount,
     expected_this_saturday: expectedThisSaturday,
     outstanding_records: missedRecords,
     weekly_records: enrichedRecords
@@ -647,10 +789,11 @@ async function markWeekMissed({
   }
 
   if (!existing) {
+    const wkNo = computeWeekNumber(targetDate, trackingConfig);
     await db.prepare(`
-      INSERT INTO savings_weekly_records (member_id, due_date, expected_amount, paid_amount, status, manually_marked)
-      VALUES (?, ?, ?, 0, 'pending', 0)
-    `).run(memberId, targetDate, expectedAmt);
+      INSERT INTO savings_weekly_records (member_id, member_name_snapshot, week_no, due_date, expected_amount, paid_amount, status, week_status, manually_marked)
+      VALUES (?, ?, ?, ?, ?, 0, 'pending', 'OPEN', 0)
+    `).run(memberId, member.name, wkNo, targetDate, expectedAmt);
   }
 
   const preSummary = await reconcileMemberWeekly({
@@ -673,9 +816,9 @@ async function markWeekMissed({
   let missedTxId = targetRecord?.missed_tx_id || null;
   if (!missedTxId) {
     const txRes = await db.prepare(`
-      INSERT INTO savings_transactions (member_id, amount, type, notes, confirmed_by, due_date)
-      VALUES (?, ?, 'missed', ?, ?, ?)
-    `).run(memberId, remaining, txNote, clerkEmail, targetDate);
+      INSERT INTO savings_transactions (member_id, member_name_snapshot, amount, type, notes, confirmed_by, due_date)
+      VALUES (?, ?, ?, 'missed', ?, ?, ?)
+    `).run(memberId, member.name, remaining, txNote, clerkEmail, targetDate);
     missedTxId = txRes.lastInsertRowid;
   }
 
@@ -801,9 +944,9 @@ async function markWeekPaid({
   let createdTxId = null;
   if (recordPayment) {
     const txRes = await db.prepare(`
-      INSERT INTO savings_transactions (member_id, amount, type, notes, confirmed_by, due_date)
-      VALUES (?, ?, 'payment', ?, ?, ?)
-    `).run(memberId, payAmount, finalNote, clerkEmail, targetRec.due_date);
+      INSERT INTO savings_transactions (member_id, member_name_snapshot, amount, type, notes, confirmed_by, due_date)
+      VALUES (?, ?, ?, 'payment', ?, ?, ?)
+    `).run(memberId, member.name, payAmount, finalNote, clerkEmail, targetRec.due_date);
     createdTxId = txRes.lastInsertRowid;
 
     await db.prepare(`
@@ -871,6 +1014,10 @@ module.exports = {
   getSaturdaysBetween,
   toDateStr,
   isSaturdayClosed,
+  computeWeekNumber,
+  matchUserRecordToMember,
+  resolveMemberForUser,
+  resolveBoundMemberByTelegramId,
   ensureWeeklyTrackingSchema,
   getTrackingConfig,
   getActiveSavingsMembers,
