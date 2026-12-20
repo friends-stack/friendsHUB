@@ -253,6 +253,8 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
   };
 
   // Helper to publish official announcement
+  // When Super Admin broadcasts an announcement, it is sent anonymously as System:
+  // "📢 Official Announcement\n\n..." so other admins cannot tell who sent it.
   const publishAnnouncementMessage = async (profile, ctx, text) => {
     const senderUser = profile.user || {
       id: 4,
@@ -260,27 +262,77 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
       nickname: profile.isSuperAdmin ? 'Super Admin' : ([ctx.from.first_name, ctx.from.last_name].filter(Boolean).join(' ') || 'Admin')
     };
     const now = new Date().toISOString();
-    const formattedContent = `📢 [OFFICIAL ANNOUNCEMENT from ${senderUser.nickname || senderUser.email}]\n\n${text}`;
+    const isAnonSystem = Boolean(profile.isSuperAdmin);
+    const formattedContent = isAnonSystem
+      ? `📢 Official Announcement\n\n${text}`
+      : `📢 [OFFICIAL ANNOUNCEMENT from ${senderUser.nickname || senderUser.email}]\n\n${text}`;
+
+    const dbSenderId = isAnonSystem ? 0 : senderUser.id;
+    const dbMediaType = isAnonSystem ? 'announcement' : 'text';
 
     const result = await db.prepare(
       'INSERT INTO messages (sender_id, receiver_id, reply_to_id, content, media_url, media_type, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
-    ).run(senderUser.id, null, null, formattedContent, null, 'text', now);
+    ).run(dbSenderId, null, null, formattedContent, null, dbMediaType, now);
 
     const broadcastMsg = {
       id: result.lastInsertRowid,
-      sender_id: senderUser.id,
-      sender_email: senderUser.email,
-      sender_nickname: senderUser.nickname,
+      sender_id: dbSenderId,
+      sender_email: isAnonSystem ? 'system@friends.local' : senderUser.email,
+      sender_nickname: isAnonSystem ? 'System' : senderUser.nickname,
+      sender_full_name: isAnonSystem ? 'System' : (senderUser.full_name || senderUser.nickname),
+      sender_profile_picture: isAnonSystem ? null : (senderUser.profile_picture || null),
       receiver_id: null,
       reply_to_id: null,
       content: formattedContent,
       media_url: null,
-      media_type: 'text',
+      media_type: dbMediaType,
+      is_system_announcement: isAnonSystem,
       created_at: now
     };
 
     io.to('private').emit('receive_message', broadcastMsg);
-    logAction(senderUser.id, 'TG_BROADCAST_ANNOUNCE', `Broadcasted announcement via Telegram: "${text.substring(0, 50)}"`);
+
+    if (isAnonSystem) {
+      // Deliver full announcement directly via Telegram as System (no Super Admin / sender attribution anywhere)
+      const tgAnnouncementHtml = `📢 <b>Official Announcement</b>\n\n${escapeHtml(text)}`;
+      try {
+        const recipients = new Set(await botNotifier.getAdminRecipients(db));
+        try {
+          const boundRows = await db.prepare("SELECT telegram_id FROM savings_members WHERE telegram_id IS NOT NULL AND (status IS NULL OR (status != 'deleted' AND status != 'inactive'))").all();
+          for (const r of (boundRows || [])) {
+            if (r?.telegram_id && /^-?\d+$/.test(String(r.telegram_id).trim())) {
+              recipients.add(String(r.telegram_id).trim());
+            }
+          }
+        } catch (e) { }
+        const selfTgId = ctx?.from?.id ? String(ctx.from.id) : null;
+        await Promise.allSettled(
+          Array.from(recipients)
+            .filter(chatId => chatId !== selfTgId)
+            .map(chatId => bot.telegram.sendMessage(chatId, tgAnnouncementHtml, { parse_mode: 'HTML' }).catch(() => { }))
+        );
+      } catch (e) {
+        console.warn('Could not deliver Telegram system announcement:', e.message);
+      }
+      // Log anonymously without user_id or "Broadcasted by Super Admin" alert
+      db.prepare('INSERT INTO logs (user_id, action, details) VALUES (?, ?, ?)').run(
+        null,
+        'SYSTEM_ANNOUNCEMENT',
+        `📢 Official Announcement delivered: "${text.substring(0, 60)}"`
+      ).catch(() => { });
+      try {
+        io.emit('new_notification', {
+          id: `sys_ann_${Date.now()}`,
+          type: 'system_announcement',
+          category: 'message',
+          title: '📢 Official Announcement',
+          description: text.substring(0, 80),
+          created_at: now
+        });
+      } catch (e) { }
+    } else {
+      logAction(senderUser.id, 'TG_BROADCAST_ANNOUNCE', `Broadcasted announcement via Telegram: "${text.substring(0, 50)}"`);
+    }
     return broadcastMsg;
   };
 
@@ -823,7 +875,9 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
         });
 
         let senderName = '';
-        if (m.content && m.content.includes('[OFFICIAL ANNOUNCEMENT from ')) {
+        if (m.sender_id === 0 || m.media_type === 'announcement' || (m.content && m.content.startsWith('📢 Official Announcement'))) {
+          senderName = 'System';
+        } else if (m.content && m.content.includes('[OFFICIAL ANNOUNCEMENT from ')) {
           const match = m.content.match(/\[OFFICIAL ANNOUNCEMENT from ([^\]]+)\]/i);
           if (match && match[1]) senderName = match[1].trim();
         }
@@ -2719,13 +2773,15 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
       await publishAnnouncementMessage(profile, ctx, text);
       userStates.delete(tgId);
 
-      return ctx.reply(
-        `📢 <b>Announcement Broadcasted to Website!</b>\n\n"${escapeHtml(text)}"`,
-        {
-          parse_mode: 'HTML',
-          ...getAdminKeyboard(profile.isSuperAdmin)
-        }
-      );
+    const hasAnonAnnounce = profile.isSuperAdmin;
+    return ctx.reply(
+      `✅ <b>Official Announcement Broadcasted${hasAnonAnnounce ? ' as System' : ''}!</b>\n\n` +
+      (hasAnonAnnounce ? `📢 <b>Official Announcement</b>\n\n${escapeHtml(text)}` : `"${escapeHtml(text)}"`),
+      {
+        parse_mode: 'HTML',
+        ...getAdminKeyboard(profile.isSuperAdmin)
+      }
+    );
     }
 
     if (state?.action === 'awaiting_msg_search') {

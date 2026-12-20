@@ -2249,20 +2249,21 @@ app.get('/api/notifications', checkAuth, async (req, res) => {
         SELECT m.id, m.content, m.media_type, m.created_at, m.sender_id,
                u.nickname, u.full_name, u.email
         FROM messages m
-        JOIN users u ON m.sender_id = u.id
+        LEFT JOIN users u ON m.sender_id = u.id
         WHERE m.sender_id != ?
         ORDER BY m.created_at DESC LIMIT 8
       `).all(currentUserId);
 
       for (const msg of recentMessages) {
-        const sender = msg.nickname || msg.full_name || msg.email.split('@')[0];
-        const preview = msg.media_type === 'image' ? '📷 Shared an image in chat' : (msg.content?.substring(0, 50) || 'Sent a message');
+        const isSysAnn = msg.sender_id === 0 || msg.media_type === 'announcement' || (msg.content && msg.content.startsWith('📢 Official Announcement'));
+        const sender = isSysAnn ? 'System' : (msg.nickname || msg.full_name || msg.email?.split('@')[0] || 'Friend');
+        const preview = msg.media_type === 'image' ? '📷 Shared an image in chat' : (msg.content?.substring(0, 60) || 'Sent a message');
         notifications.push({
           id: `msg_${msg.id}`,
-          type: 'unread_message',
+          type: isSysAnn ? 'system_announcement' : 'unread_message',
           category: 'message',
-          title: `💬 New Message from ${sender}`,
-          description: `"${preview}"`,
+          title: isSysAnn ? '📢 Official Announcement' : `💬 New Message from ${sender}`,
+          description: isSysAnn ? preview : `"${preview}"`,
           sender,
           target_tab: 'messages',
           created_at: msg.created_at
@@ -2624,13 +2625,27 @@ app.get('/api/messages', checkAuth, async (req, res) => {
     SELECT m.*, u.email as sender_email, u.profile_picture as sender_profile_picture, u.full_name as sender_full_name, u.nickname as sender_nickname,
            r.content as reply_content, ru.email as reply_sender_email
     FROM messages m 
-    JOIN users u ON m.sender_id = u.id 
+    LEFT JOIN users u ON m.sender_id = u.id 
     LEFT JOIN messages r ON m.reply_to_id = r.id
     LEFT JOIN users ru ON r.sender_id = ru.id
     ORDER BY m.created_at ASC 
     LIMIT 200
   `).all();
-  res.json(messages);
+  const maskedMessages = (messages || []).map(m => {
+    if (m.sender_id === 0 || m.media_type === 'announcement' || (m.content && m.content.startsWith('📢 Official Announcement'))) {
+      return {
+        ...m,
+        sender_id: 0,
+        sender_email: 'system@friends.local',
+        sender_nickname: 'System',
+        sender_full_name: 'System',
+        sender_profile_picture: null,
+        is_system_announcement: true
+      };
+    }
+    return m;
+  });
+  res.json(maskedMessages);
 });
 
 app.put('/api/messages/:id', checkAuth, async (req, res) => {

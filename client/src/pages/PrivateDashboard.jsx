@@ -2563,10 +2563,18 @@ const PrivateDashboard = ({ user, setUser }) => {
                     return sId === myId || rId === myId || rId === null;
                   }).map((msg, i) => {
                     const sId = Number(msg.sender_id || msg.senderId);
-                    const isOwnMsg = sId === Number(user.id);
-                    const senderUser = users.find(u => Number(u.id) === sId);
-                    const senderName = msg.sender_full_name || msg.sender_nickname || senderUser?.full_name || senderUser?.nickname || (msg.sender_email ? (msg.sender_email.split('@')[0].charAt(0).toUpperCase() + msg.sender_email.split('@')[0].slice(1)) : 'Friend');
-                    const senderAvatar = msg.sender_profile_picture || senderUser?.profile_picture || (isOwnMsg ? user.profile_picture : '');
+                    const isSystemAnnouncement = Boolean(
+                      msg.is_system_announcement ||
+                      msg.media_type === 'announcement' ||
+                      sId === 0 ||
+                      (msg.content && msg.content.startsWith('📢 Official Announcement'))
+                    );
+                    const isOwnMsg = !isSystemAnnouncement && sId === Number(user.id);
+                    const senderUser = isSystemAnnouncement ? null : users.find(u => Number(u.id) === sId);
+                    const senderName = isSystemAnnouncement
+                      ? 'System'
+                      : (msg.sender_full_name || msg.sender_nickname || senderUser?.full_name || senderUser?.nickname || (msg.sender_email ? (msg.sender_email.split('@')[0].charAt(0).toUpperCase() + msg.sender_email.split('@')[0].slice(1)) : 'Friend'));
+                    const senderAvatar = isSystemAnnouncement ? '' : (msg.sender_profile_picture || senderUser?.profile_picture || (isOwnMsg ? user.profile_picture : ''));
                     const timeStr = msg.created_at ? (() => {
                       try {
                         const d = new Date(msg.created_at);
@@ -2610,12 +2618,12 @@ const PrivateDashboard = ({ user, setUser }) => {
                         {/* Left Avatar (Eager + Instant Fallback) */}
                         <div
                           onClick={() => {
-                            if (sId) {
+                            if (!isSystemAnnouncement && sId) {
                               setViewingProfileUserId(sId);
                               setActiveTab('profile');
                             }
                           }}
-                          style={{ position: 'relative', flexShrink: 0, cursor: 'pointer' }}
+                          style={{ position: 'relative', flexShrink: 0, cursor: isSystemAnnouncement ? 'default' : 'pointer' }}
                         >
                           {senderAvatar ? (
                             <img
@@ -2641,7 +2649,7 @@ const PrivateDashboard = ({ user, setUser }) => {
                             width: '48px',
                             height: '48px',
                             borderRadius: '50%',
-                            background: isOwnMsg ? '#0b7a36' : '#2563eb',
+                            background: isSystemAnnouncement ? '#0f172a' : (isOwnMsg ? '#0b7a36' : '#2563eb'),
                             color: 'white',
                             display: senderAvatar ? 'none' : 'flex',
                             alignItems: 'center',
@@ -2650,7 +2658,7 @@ const PrivateDashboard = ({ user, setUser }) => {
                             fontSize: '1.1rem',
                             textTransform: 'uppercase'
                           }}>
-                            {senderName[0]}
+                            {isSystemAnnouncement ? '📢' : senderName[0]}
                           </div>
                           <span style={{
                             position: 'absolute',
@@ -2669,12 +2677,12 @@ const PrivateDashboard = ({ user, setUser }) => {
                           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.4rem' }}>
                             <span
                               onClick={() => {
-                                if (sId) {
+                                if (!isSystemAnnouncement && sId) {
                                   setViewingProfileUserId(sId);
                                   setActiveTab('profile');
                                 }
                               }}
-                              style={{ display: 'inline-flex', alignItems: 'center', gap: '0.28rem', fontSize: '0.88rem', fontWeight: 800, color: '#0f172a', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', cursor: 'pointer', minWidth: 0 }}
+                              style={{ display: 'inline-flex', alignItems: 'center', gap: '0.28rem', fontSize: '0.88rem', fontWeight: 800, color: '#0f172a', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', cursor: isSystemAnnouncement ? 'default' : 'pointer', minWidth: 0 }}
                             >
                               <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{senderName}</span>
                               <VerifiedBadge size={14} />
@@ -2832,11 +2840,11 @@ const PrivateDashboard = ({ user, setUser }) => {
 
                       {/* Desktop/Tablet Bubble (768px+ UNCHANGED) */}
                       <div className="chat-desktop-bubble" style={{ 
-                        background: Number(msg.sender_id || msg.senderId) === Number(user.id) ? '#3b82f6' : '#ffffff',
-                          color: Number(msg.sender_id || msg.senderId) === Number(user.id) ? 'white' : '#1e293b',
+                        background: isOwnMsg ? '#3b82f6' : (isSystemAnnouncement ? '#f0fdf4' : '#ffffff'),
+                          color: isOwnMsg ? 'white' : '#1e293b',
                           padding: '1rem',
                           borderRadius: '20px',
-                          border: Number(msg.sender_id || msg.senderId) === Number(user.id) ? 'none' : '1px solid #e2e8f0',
+                          border: isOwnMsg ? 'none' : (isSystemAnnouncement ? '1px solid #86efac' : '1px solid #e2e8f0'),
                           boxShadow: 'none',
                           display: 'flex',
                           flexDirection: 'column',
@@ -2844,12 +2852,11 @@ const PrivateDashboard = ({ user, setUser }) => {
                           minWidth: '120px'
                         }}>
                           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '1rem' }}>
-                            {Number(msg.sender_id || msg.senderId) !== Number(user.id) ? (
+                            {!isOwnMsg ? (
                               <div 
                                 onClick={() => {
-                                  const targetId = msg.sender_id || msg.senderId;
-                                  if (targetId) {
-                                    setViewingProfileUserId(targetId);
+                                  if (!isSystemAnnouncement && sId) {
+                                    setViewingProfileUserId(sId);
                                     setActiveTab('profile');
                                   }
                                 }}
@@ -2858,14 +2865,14 @@ const PrivateDashboard = ({ user, setUser }) => {
                                   color: '#16a34a', 
                                   marginBottom: '0.1rem',
                                   fontWeight: 700,
-                                  cursor: 'pointer',
+                                  cursor: isSystemAnnouncement ? 'default' : 'pointer',
                                   display: 'inline-flex',
                                   alignItems: 'center',
                                   gap: '0.25rem'
                                 }}
-                                title="Click to view profile"
+                                title={isSystemAnnouncement ? 'System Announcement' : 'Click to view profile'}
                               >
-                                👤 {msg.sender_email ? (msg.sender_email.split('@')[0].charAt(0).toUpperCase() + msg.sender_email.split('@')[0].slice(1)) : 'User'}
+                                {isSystemAnnouncement ? '📢 System' : `👤 ${msg.sender_email ? (msg.sender_email.split('@')[0].charAt(0).toUpperCase() + msg.sender_email.split('@')[0].slice(1)) : 'User'}`}
                                 <VerifiedBadge size={13} />
                               </div>
                             ) : (

@@ -14,13 +14,13 @@ const DASHBOARD_URL = 'https://friendshub-pewx.onrender.com/private';
 
 /**
  * Persistent Reply Keyboard Architecture (General Menu Only — NO My Progress, NO duplicate/specific buttons).
- * Specific actions live inside inline sub-menus.
+ * is_persistent: false preserves the native hide/show chevron button on mobile phones (Android & iOS).
  */
 function getMemberPersistentKeyboard() {
   return Markup.keyboard([
     ['📊 My Account', '🧾 Report'],
     ['💰 Friends Savings', '❓ Help']
-  ]).resize().persistent(true);
+  ]).resize().persistent(false);
 }
 
 function getAdminPersistentKeyboard() {
@@ -28,7 +28,7 @@ function getAdminPersistentKeyboard() {
     ['📊 My Account', '🧾 Report'],
     ['💰 Friends Savings', '⚙️ Admin Panel'],
     ['❓ Help']
-  ]).resize().persistent(true);
+  ]).resize().persistent(false);
 }
 
 function formatPlainAmount(val) {
