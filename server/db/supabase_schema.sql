@@ -109,6 +109,7 @@ CREATE TABLE IF NOT EXISTS savings_investments (
   allocated_amount NUMERIC NOT NULL,
   projected_profit NUMERIC DEFAULT 0,
   challenges TEXT,
+  notes TEXT,
   expected_days INTEGER,
   status TEXT DEFAULT 'active',
   completed_at TIMESTAMP,

@@ -589,12 +589,14 @@ const db = {
       allocated_amount NUMERIC NOT NULL,
       projected_profit NUMERIC DEFAULT 0,
       challenges TEXT,
+      notes TEXT,
       expected_days INTEGER,
       status TEXT DEFAULT 'active',
       completed_at TIMESTAMP,
       created_at TIMESTAMP DEFAULT now()
     )
   `);
+  await db.exec("ALTER TABLE savings_investments ADD COLUMN IF NOT EXISTS notes TEXT");
   await db.exec(`
     CREATE TABLE IF NOT EXISTS savings_cycles (
       id BIGSERIAL PRIMARY KEY,
@@ -1814,13 +1816,13 @@ const normalizeInvestmentTimestamp = (raw) => {
 };
 
 app.post('/api/savings/investments', checkAuth, checkPaymentClerk, async (req, res) => {
-  const { project_name, allocated_amount, projected_profit, challenges, expected_days, created_at } = req.body;
+  const { project_name, allocated_amount, projected_profit, challenges, notes, expected_days, created_at } = req.body;
   const startTimestamp = normalizeInvestmentTimestamp(created_at);
   const result = startTimestamp
-    ? await db.prepare('INSERT INTO savings_investments (project_name, allocated_amount, projected_profit, challenges, expected_days, created_at) VALUES (?, ?, ?, ?, ?, ?)')
-        .run(project_name, allocated_amount, projected_profit || 0, challenges || '', expected_days || null, startTimestamp)
-    : await db.prepare('INSERT INTO savings_investments (project_name, allocated_amount, projected_profit, challenges, expected_days) VALUES (?, ?, ?, ?, ?)')
-        .run(project_name, allocated_amount, projected_profit || 0, challenges || '', expected_days || null);
+    ? await db.prepare('INSERT INTO savings_investments (project_name, allocated_amount, projected_profit, challenges, notes, expected_days, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+        .run(project_name, allocated_amount, projected_profit || 0, challenges || '', notes || '', expected_days || null, startTimestamp)
+    : await db.prepare('INSERT INTO savings_investments (project_name, allocated_amount, projected_profit, challenges, notes, expected_days) VALUES (?, ?, ?, ?, ?, ?)')
+        .run(project_name, allocated_amount, projected_profit || 0, challenges || '', notes || '', expected_days || null);
 
   const actor = await db.prepare('SELECT nickname, email FROM users WHERE id = ?').get(req.user.id);
   const actorName = actor ? (actor.nickname || actor.email.split('@')[0]) : 'Clerk';

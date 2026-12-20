@@ -139,7 +139,7 @@ const SavingsTracker = ({ user }) => {
   const [successModal, setSuccessModal] = useState({ isOpen: false, message: '' });
   const [visualPrompt, setVisualPrompt] = useState({ isOpen: false, title: '', placeholder: '', defaultValue: '', onConfirm: null });
   const [paymentForm, setPaymentForm] = useState({ amount: 300, notes: '', date: '', time: '', type: 'payment' });
-  const [investmentForm, setInvestmentForm] = useState({ projectName: '', allocatedAmount: '', projectedProfit: '', challenges: '', expectedDays: '', startDate: '' });
+  const [investmentForm, setInvestmentForm] = useState({ projectName: '', allocatedAmount: '', projectedProfit: '', challenges: '', notes: '', expectedDays: '', startDate: '' });
   const [completionForm, setCompletionForm] = useState({ finalProfit: '', challenges: '', returnDate: '' });
 
   // Cash In / Cash Out Modal State (Inspired by cash entry design)
@@ -803,11 +803,12 @@ const SavingsTracker = ({ user }) => {
           allocated_amount: investmentForm.allocatedAmount,
           projected_profit: investmentForm.projectedProfit || 0,
           challenges: investmentForm.challenges || '',
+          notes: investmentForm.notes || '',
           expected_days: investmentForm.expectedDays || null,
           created_at: `${chosenStartDate} 12:00:00`
         }, { headers: { Authorization: `Bearer ${localStorage.getItem('token')}` } });
         await fetchAllData();
-        setInvestmentForm({ projectName: '', allocatedAmount: '', projectedProfit: '', challenges: '', expectedDays: '', startDate: getTodayDateString() });
+        setInvestmentForm({ projectName: '', allocatedAmount: '', projectedProfit: '', challenges: '', notes: '', expectedDays: '', startDate: getTodayDateString() });
         setShowInvestmentModal(false);
         setConfirmation({ ...confirmation, isOpen: false });
         showSuccess("New business started!");
@@ -5179,6 +5180,10 @@ const SavingsTracker = ({ user }) => {
               <input type="number" min="1" placeholder="e.g., 3" value={investmentForm.expectedDays} onChange={e => setInvestmentForm({ ...investmentForm, expectedDays: e.target.value })} style={{ width: '100%', padding: '0.8rem', borderRadius: '12px', border: '1px solid #E5E7EB' }} />
             </div>
             <div>
+              <label style={{ fontSize: '0.9rem', fontWeight: 600, display: 'block', marginBottom: '0.5rem' }}>Notes (Optional)</label>
+              <textarea placeholder="Add notes, partner details, or reminders for this investment..." value={investmentForm.notes} onChange={e => setInvestmentForm({ ...investmentForm, notes: e.target.value })} style={{ width: '100%', padding: '0.8rem', borderRadius: '12px', border: '1px solid #E5E7EB', minHeight: '90px', fontFamily: 'inherit', resize: 'vertical' }} />
+            </div>
+            <div>
               <label style={{ fontSize: '0.9rem', fontWeight: 600, display: 'block', marginBottom: '0.5rem' }}>Business Challenges / Details (Optional)</label>
               <textarea placeholder="Mention risks, elements or properties of this business..." value={investmentForm.challenges} onChange={e => setInvestmentForm({ ...investmentForm, challenges: e.target.value })} style={{ width: '100%', padding: '0.8rem', borderRadius: '12px', border: '1px solid #E5E7EB', minHeight: '100px', fontFamily: 'inherit' }} />
             </div>
@@ -5246,6 +5251,31 @@ const SavingsTracker = ({ user }) => {
                 </div>
               </div>
             </div>
+
+            {selectedInvestment.notes && (
+              <div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', marginBottom: '0.75rem' }}>
+                  <div style={{ width: '32px', height: '32px', borderRadius: '8px', background: '#F0FDF4', color: '#16A34A', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                    <FileText size={18} />
+                  </div>
+                  <span style={{ fontSize: '0.85rem', fontWeight: 700, color: '#111827' }}>Notes</span>
+                </div>
+                <div style={{
+                  background: '#F0FDF4',
+                  padding: '1rem 1.25rem',
+                  borderRadius: '16px',
+                  fontSize: '0.9rem',
+                  color: '#166534',
+                  lineHeight: 1.6,
+                  border: '1px solid #BBF7D0',
+                  whiteSpace: 'pre-wrap',
+                  maxHeight: '180px',
+                  overflowY: 'auto'
+                }}>
+                  {selectedInvestment.notes}
+                </div>
+              </div>
+            )}
 
             <div>
               <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', marginBottom: '1rem' }}>
@@ -6232,9 +6262,14 @@ const SavingsTracker = ({ user }) => {
                                 <strong style={{ color: '#16A34A' }}>{formatCurrency(inv.projected_profit || 0)}</strong>
                               </div>
                             </div>
+                            {inv.notes && (
+                              <div style={{ fontSize: '0.75rem', color: '#166534' }}>
+                                Notes: {inv.notes}
+                              </div>
+                            )}
                             {inv.challenges && (
                               <div style={{ fontSize: '0.75rem', color: '#64748B', fontStyle: 'italic' }}>
-                                Notes: {inv.challenges}
+                                Challenges: {inv.challenges}
                               </div>
                             )}
                           </div>
