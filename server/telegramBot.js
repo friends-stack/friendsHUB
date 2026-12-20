@@ -161,12 +161,15 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
       user.telegram_username = cleanUsername;
     }
 
-    // Auto-promote bot_access if matching user is an admin or enrolled member on the platform
-    if (user && access && access.role === 'pending') {
-      if (['super_admin', 'admin'].includes(user.role)) {
+    // Keep bot_access synced when user is an admin/super_admin on the platform (and not explicitly rejected)
+    if (user && access && access.role !== 'rejected') {
+      if (user.role === 'super_admin' && access.role !== 'super_admin') {
+        await db.prepare("UPDATE bot_access SET role = 'super_admin' WHERE telegram_id = ?").run(tgId);
+        access.role = 'super_admin';
+      } else if (user.role === 'admin' && access.role !== 'admin' && access.role !== 'super_admin') {
         await db.prepare("UPDATE bot_access SET role = 'admin' WHERE telegram_id = ?").run(tgId);
         access.role = 'admin';
-      } else if (user.created_by_admin === 1 || user.role === 'authorized') {
+      } else if (access.role === 'pending' && (user.created_by_admin === 1 || user.role === 'authorized')) {
         await db.prepare("UPDATE bot_access SET role = 'user' WHERE telegram_id = ?").run(tgId);
         access.role = 'user';
       }
@@ -1812,8 +1815,8 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
     }
   };
 
-  bot.hears(['📊 Financial Summary', 'Financial Summary', '/finance', '/financialsummary'], handleFinancialSummary);
-  bot.command(['finance', 'financialsummary'], handleFinancialSummary);
+  bot.hears(['📊 Financial Review', 'Financial Review', '📊 Financial Summary', 'Financial Summary', '/finance', '/financialsummary', '/review'], handleFinancialSummary);
+  bot.command(['finance', 'financialsummary', 'review'], handleFinancialSummary);
 
   // Direct Command & Button: 🌐 Open Website
   const handleOpenWebsite = async (ctx) => {
@@ -2495,15 +2498,15 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
     await memberFeatures.handleMyAccount(ctx, { db, bound, keyboard });
   });
 
-  // 2. 📈 My Progress (inline range selector -> PDF)
-  bot.hears(['📈 My Progress', 'My Progress'], async (ctx) => {
-    const { profile, bound, keyboard } = await resolveBoundForCtx(ctx);
-    await memberFeatures.handleMyProgressMenu(ctx, { db, bound, profile, keyboard });
-  });
-
-  // 3. 🧾 Report (inline PDF Statement + CSV Export selector; also accepts 🧾 Documents alias)
+  // 2. 🧾 Report (unified inline selector for This Month, This Year, Full History, PDF & CSV; also refreshes old My Progress button)
   bot.hears(['🧾 Report', 'Report', '🧾 Documents', 'Documents'], async (ctx) => {
     const { profile, bound } = await resolveBoundForCtx(ctx);
+    await memberFeatures.handleReportMenu(ctx, { db, bound, profile });
+  });
+
+  bot.hears(['📈 My Progress', 'My Progress'], async (ctx) => {
+    const { profile, bound, keyboard } = await resolveBoundForCtx(ctx);
+    await ctx.reply('🧾 Progress reports are now inside <b>🧾 Report</b> (menu updated):', { parse_mode: 'HTML', ...keyboard });
     await memberFeatures.handleReportMenu(ctx, { db, bound, profile });
   });
 
@@ -2536,7 +2539,7 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
       ]);
     }
     rows.push([
-      Markup.button.callback('📊 Financial Summary', 'admin_panel_finance')
+      Markup.button.callback('📊 Financial Review', 'admin_panel_finance')
     ]);
     rows.push([
       Markup.button.callback('🧾 Member / Group Reports (Admin)', 'stmt_admin_members')

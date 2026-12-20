@@ -755,38 +755,41 @@ const notifyMissedPayment = async ({ bot, db, memberName, amount, clerkName, not
  * 6. FINANCIAL SUMMARIES GROUPED BY PAYMENT CATEGORY
  */
 const formatFinancialSummaryText = (totals) => {
-  const formattedReceived = Number(totals.totalReceived).toLocaleString();
-  const formattedMissed = Number(totals.totalOutstandingMissed).toLocaleString();
-  const formattedWorkingCapital = Number(totals.remainingMoney).toLocaleString();
-  const formattedMoneyAtWork = Number(totals.moneyAtWork).toLocaleString();
-  const formattedProfits = Number(totals.completedProfits).toLocaleString();
+  const fmt = (n) => Number(n || 0).toLocaleString('en-US', { maximumFractionDigits: 2 });
+  const formattedReceived = fmt(totals.totalReceived);
+  const formattedMissed = fmt(totals.totalOutstandingMissed);
+  const formattedWorkingCapital = fmt(totals.remainingMoney);
+  const formattedMoneyAtWork = fmt(totals.moneyAtWork);
+  const formattedProfits = fmt(totals.completedProfits);
 
   let text =
-    `📊 <b>FINANCIAL SUMMARY BY PAYMENT CATEGORY</b>\n\n` +
-    `📁 <b>CATEGORY 1: WEEKLY SAVINGS POOL</b>\n` +
-    `• 🟢 <b>Received Payments:</b> ETB ${formattedReceived} (${totals.paymentsCount} payments)\n` +
-    `• 🔴 <b>Missed / Overdue Payments:</b> ETB ${formattedMissed}\n` +
+    `📊 <b>FINANCIAL REVIEW</b>\n\n` +
+    `📁 <b>PART 1: WEEKLY REPORT</b>\n` +
+    `• 🟢 <b>Received:</b> ETB ${formattedReceived}\n` +
+    `• <b>Number of payment:</b> ${totals.paymentsCount}\n` +
+    `• 🔴 <b>Missed  :</b> ETB ${formattedMissed}\n` +
     `• 👥 <b>Tracked Members:</b> ${totals.membersCount}\n\n` +
-    `📁 <b>CATEGORY 2: BUSINESS INVESTMENTS</b>\n` +
-    `• 🔵 <b>Capital at Work:</b> ETB ${formattedMoneyAtWork} (Active Projects)\n` +
-    `• 📈 <b>Realized Profits:</b> ETB ${formattedProfits} (Completed)\n\n` +
-    `📁 <b>CATEGORY 3: CASH & WORKING CAPITAL</b>\n` +
-    `• 🟡 <b>Available Working Capital:</b> ETB ${formattedWorkingCapital} (Cash & Bank)\n\n` +
+    `📁 <b>PART 2: BUSINESS REPORT</b>\n` +
+    `• 🔵 <b>Money at Work:</b> ETB ${formattedMoneyAtWork}\n` +
+    `• 📈 <b>Profits:</b> ETB ${formattedProfits}\n\n` +
+    `📁 <b>PART 3: CASH &amp; WORKING CAPITAL</b>\n` +
+    `• 🟡 <b>Available :</b> ETB ${formattedWorkingCapital}\n\n` +
     `━━━━━━━━━━━━━━━━━━━━━━━━\n` +
-    `👥 <b>INDIVIDUAL MEMBER BREAKDOWN:</b>\n`;
+    `👥 <b>INDIVIDUAL MEMBER</b>\n`;
 
   if (totals.memberDebts && totals.memberDebts.length > 0) {
     totals.memberDebts.forEach((m, idx) => {
       const statusIcon = m.debt > 0 ? '⚠️' : '✅';
       text +=
-        `<b>${idx + 1}. ${escapeHtml(m.name)}:</b>\n` +
-        `   • Paid: ETB ${Number(m.paid).toLocaleString()} | Missed Debt: ETB ${Number(m.debt).toLocaleString()} ${statusIcon}\n`;
+        `${idx + 1}. <b>${escapeHtml(m.name)}:</b>\n` +
+        `   • Paid: ETB ${fmt(m.paid)}\n` +
+        `   • Missed Debt: ETB ${fmt(m.debt)} ${statusIcon}\n`;
     });
   } else {
     text += `<i>No member transactions recorded yet.</i>\n`;
   }
 
-  text += `\n<i>Verified live against database records.</i>`;
+  text += `\n<i>Verified by the clerk</i>`;
   return text;
 };
 
