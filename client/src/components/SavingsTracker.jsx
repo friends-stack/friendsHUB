@@ -139,8 +139,8 @@ const SavingsTracker = ({ user }) => {
   const [successModal, setSuccessModal] = useState({ isOpen: false, message: '' });
   const [visualPrompt, setVisualPrompt] = useState({ isOpen: false, title: '', placeholder: '', defaultValue: '', onConfirm: null });
   const [paymentForm, setPaymentForm] = useState({ amount: 300, notes: '', date: '', time: '', type: 'payment' });
-  const [investmentForm, setInvestmentForm] = useState({ projectName: '', amount: '', projectedProfit: '', challenges: '', expectedDays: '' });
-  const [completionForm, setCompletionForm] = useState({ finalProfit: '', challenges: '' });
+  const [investmentForm, setInvestmentForm] = useState({ projectName: '', allocatedAmount: '', projectedProfit: '', challenges: '', expectedDays: '', startDate: '' });
+  const [completionForm, setCompletionForm] = useState({ finalProfit: '', challenges: '', returnDate: '' });
 
   // Cash In / Cash Out Modal State (Inspired by cash entry design)
   const [showCashEntryModal, setShowCashEntryModal] = useState(false);
@@ -742,19 +742,72 @@ const SavingsTracker = ({ user }) => {
     } catch (e) { showToast("Error setting clerk: " + (e.response?.data?.error || e.message)); }
   };
 
+  const parseCalendarDate = (val) => {
+    if (!val) return null;
+    if (typeof val === 'string') {
+      const m = val.trim().match(/^(\d{4})-(\d{2})-(\d{2})/);
+      if (m && val.trim().length === 10) {
+        return new Date(parseInt(m[1], 10), parseInt(m[2], 10) - 1, parseInt(m[3], 10));
+      }
+    }
+    const d = new Date(val);
+    if (Number.isNaN(d.getTime())) return null;
+    return new Date(d.getFullYear(), d.getMonth(), d.getDate());
+  };
+
+  const toDateInputValue = (val) => {
+    const d = parseCalendarDate(val);
+    if (!d) return getTodayDateString();
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${y}-${m}-${day}`;
+  };
+
+  const getInvestmentDurationDays = (startVal, endVal) => {
+    const startD = parseCalendarDate(startVal);
+    const endD = parseCalendarDate(endVal || getTodayDateString());
+    if (!startD || !endD) return 0;
+    return Math.max(0, Math.round((endD - startD) / (1000 * 60 * 60 * 24)));
+  };
+
+  const formatInvestmentDuration = (startVal, endVal) => {
+    const days = getInvestmentDurationDays(startVal, endVal);
+    if (days === 0) return 'Same day (0 Days)';
+    if (days === 1) return '1 Day';
+    if (days >= 30) {
+      const months = Math.floor(days / 30);
+      const remDays = days % 30;
+      const monthPart = `${months} mo${months > 1 ? 's' : ''}`;
+      return remDays > 0 ? `${days} Days (${monthPart} ${remDays}d)` : `${days} Days (${monthPart})`;
+    }
+    return `${days} Days`;
+  };
+
+  const handleOpenNewInvestmentModal = () => {
+    setInvestmentForm(prev => ({
+      ...prev,
+      startDate: prev.startDate || getTodayDateString()
+    }));
+    setShowInvestmentModal(true);
+  };
+
   const handleAddInvestment = async () => {
     if (!investmentForm.projectName || !investmentForm.allocatedAmount) return;
-    confirmAction("New Investment", `Are you sure you want to record an expense of ${formatCurrency(investmentForm.allocatedAmount)} for ${investmentForm.projectName}?`, async () => {
+    const chosenStartDate = investmentForm.startDate || getTodayDateString();
+    const startLabel = parseCalendarDate(chosenStartDate)?.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) || chosenStartDate;
+    confirmAction("New Investment", `Are you sure you want to record an expense of ${formatCurrency(investmentForm.allocatedAmount)} for ${investmentForm.projectName} starting on ${startLabel}?`, async () => {
       try {
         await axios.post(`${API_BASE}/api/savings/investments`, {
           project_name: investmentForm.projectName,
           allocated_amount: investmentForm.allocatedAmount,
           projected_profit: investmentForm.projectedProfit || 0,
           challenges: investmentForm.challenges || '',
-          expected_days: investmentForm.expectedDays || null
+          expected_days: investmentForm.expectedDays || null,
+          created_at: `${chosenStartDate} 12:00:00`
         }, { headers: { Authorization: `Bearer ${localStorage.getItem('token')}` } });
         await fetchAllData();
-        setInvestmentForm({ projectName: '', allocatedAmount: '', projectedProfit: '', challenges: '', expectedDays: '' });
+        setInvestmentForm({ projectName: '', allocatedAmount: '', projectedProfit: '', challenges: '', expectedDays: '', startDate: getTodayDateString() });
         setShowInvestmentModal(false);
         setConfirmation({ ...confirmation, isOpen: false });
         showSuccess("New business started!");
@@ -768,9 +821,12 @@ const SavingsTracker = ({ user }) => {
     setSelectedInvestment(inv);
 
     if (currentStatus === 'active') {
+      const startInput = toDateInputValue(inv.created_at);
+      const todayInput = getTodayDateString();
       setCompletionForm({
         finalProfit: (inv.allocated_amount + (inv.projected_profit || 0)).toString(),
-        challenges: inv.challenges || ''
+        challenges: inv.challenges || '',
+        returnDate: todayInput < startInput ? startInput : todayInput
       });
       setShowInvestmentCompleteModal(true);
       return;
@@ -792,25 +848,38 @@ const SavingsTracker = ({ user }) => {
 
   const handleCompleteInvestment = async () => {
     const totalReturned = parseFloat(completionForm.finalProfit);
+    if (Number.isNaN(totalReturned) || totalReturned < 0) {
+      showToast("Please enter a valid total cash returned amount");
+      return;
+    }
+    const chosenReturnDate = completionForm.returnDate || getTodayDateString();
+    const startCal = parseCalendarDate(selectedInvestment.created_at);
+    const returnCal = parseCalendarDate(chosenReturnDate);
+    if (startCal && returnCal && returnCal < startCal) {
+      showToast("Return date cannot be earlier than the investment start date");
+      return;
+    }
+
     const expense = selectedInvestment.allocated_amount;
     const netProfit = totalReturned - expense;
     const newRemaining = remainingMoney + totalReturned;
+    const durationText = formatInvestmentDuration(selectedInvestment.created_at, chosenReturnDate);
 
     confirmAction(
       "Confirm Return & Completion",
-      `Confirming return of ${formatCurrency(totalReturned)} (${formatCurrency(expense)} capital + ${formatCurrency(netProfit)} profit). Remaining Money will become ${formatCurrency(newRemaining)}.`,
+      `Confirming return of ${formatCurrency(totalReturned)} (${formatCurrency(expense)} capital + ${formatCurrency(netProfit)} profit) after ${durationText}. Remaining Money will become ${formatCurrency(newRemaining)}.`,
       async () => {
         try {
           await axios.put(
             `${API_BASE}/api/savings/investments/${selectedInvestment.id}/status`,
-            { status: 'completed', profit: netProfit, challenges: completionForm.challenges },
+            { status: 'completed', profit: netProfit, challenges: completionForm.challenges, completed_at: `${chosenReturnDate} 12:00:00` },
             { headers: { Authorization: `Bearer ${localStorage.getItem('token')}` } }
           );
           await fetchAllData();
           setShowInvestmentCompleteModal(false);
           setShowInvestmentDetailModal(false);
           setConfirmation({ ...confirmation, isOpen: false });
-          showSuccess(`Business completed! ${formatCurrency(totalReturned)} returned to Remaining Money.`);
+          showSuccess(`Business completed! Lasted ${durationText} • ${formatCurrency(totalReturned)} returned to Remaining Money (Net Profit: ${netProfit >= 0 ? '+' : ''}${formatCurrency(netProfit)}).`);
         } catch (e) { showToast("Error completing investment: " + (e.response?.data?.error || e.message)); }
       }
     );
@@ -3618,7 +3687,7 @@ const SavingsTracker = ({ user }) => {
                     {canTrackInvestments && (
                       <button
                         type="button"
-                        onClick={() => setShowInvestmentModal(true)}
+                        onClick={handleOpenNewInvestmentModal}
                         style={{
                           position: 'relative',
                           zIndex: 2,
@@ -3685,7 +3754,9 @@ const SavingsTracker = ({ user }) => {
                               {inv.project_name}
                             </div>
                             <div style={{ fontSize: '0.7rem', color: '#64748b', marginBottom: '0.2rem' }}>
-                              {inv.status === 'active' ? 'Started' : 'Finished'} {new Date(inv.created_at).toLocaleDateString()}
+                              {inv.status === 'active'
+                                ? `Started ${new Date(inv.created_at).toLocaleDateString()}`
+                                : `Finished ${new Date(inv.completed_at || inv.created_at).toLocaleDateString()} • ${formatInvestmentDuration(inv.created_at, inv.completed_at)}`}
                             </div>
                             <Badge
                               label={inv.status === 'active' ? 'Active & Working' : 'Mission Completed'}
@@ -3712,7 +3783,7 @@ const SavingsTracker = ({ user }) => {
                     {canTrackInvestments && (
                       <button
                         type="button"
-                        onClick={() => setShowInvestmentModal(true)}
+                        onClick={handleOpenNewInvestmentModal}
                         style={{
                           alignSelf: 'center',
                           display: 'inline-flex',
@@ -3818,7 +3889,9 @@ const SavingsTracker = ({ user }) => {
                         <div>
                           <div style={{ fontSize: '1.1rem', fontWeight: 700, color: '#111827', textDecoration: inv.status === 'completed' ? 'line-through' : 'none' }}>{inv.project_name}</div>
                           <div style={{ fontSize: '0.85rem', color: '#6B7280' }}>
-                            {inv.status === 'active' ? 'Started' : 'Finished'} {new Date(inv.created_at).toLocaleDateString()}
+                            {inv.status === 'active'
+                              ? `Started ${new Date(inv.created_at).toLocaleDateString()}`
+                              : `Finished ${new Date(inv.completed_at || inv.created_at).toLocaleDateString()} • Lasted ${formatInvestmentDuration(inv.created_at, inv.completed_at)}`}
                           </div>
                           <Badge
                             label={inv.status === 'active' ? 'Active & Working' : 'Mission Completed'}
@@ -3841,7 +3914,7 @@ const SavingsTracker = ({ user }) => {
                 )}
               </div>
 
-              {canTrackInvestments && <FloatingAddButton onClick={() => setShowInvestmentModal(true)} />}
+              {canTrackInvestments && <FloatingAddButton onClick={handleOpenNewInvestmentModal} />}
               </div>
             </motion.div>
           )}
@@ -5087,6 +5160,21 @@ const SavingsTracker = ({ user }) => {
               <input type="number" placeholder="1000" value={investmentForm.projectedProfit} onChange={e => setInvestmentForm({ ...investmentForm, projectedProfit: e.target.value })} style={{ width: '100%', padding: '0.8rem', borderRadius: '12px', border: '1px solid #E5E7EB' }} />
             </div>
             <div>
+              <label style={{ fontSize: '0.9rem', fontWeight: 600, display: 'block', marginBottom: '0.5rem' }}>Investment Start Date</label>
+              <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
+                <Calendar size={18} color="#2563EB" style={{ position: 'absolute', left: '0.85rem', pointerEvents: 'none' }} />
+                <input
+                  type="date"
+                  value={investmentForm.startDate || getTodayDateString()}
+                  onChange={e => setInvestmentForm({ ...investmentForm, startDate: e.target.value })}
+                  style={{ width: '100%', padding: '0.8rem 0.8rem 0.8rem 2.5rem', borderRadius: '12px', border: '1px solid #E5E7EB', fontFamily: 'inherit', fontWeight: 600, color: '#0F172A' }}
+                />
+              </div>
+              <div style={{ fontSize: '0.78rem', color: '#64748B', marginTop: '0.35rem' }}>
+                Used to calculate how long the investment lasted when returned.
+              </div>
+            </div>
+            <div>
               <label style={{ fontSize: '0.9rem', fontWeight: 600, display: 'block', marginBottom: '0.5rem' }}>Expected Duration (Months)</label>
               <input type="number" min="1" placeholder="e.g., 3" value={investmentForm.expectedDays} onChange={e => setInvestmentForm({ ...investmentForm, expectedDays: e.target.value })} style={{ width: '100%', padding: '0.8rem', borderRadius: '12px', border: '1px solid #E5E7EB' }} />
             </div>
@@ -5148,8 +5236,8 @@ const SavingsTracker = ({ user }) => {
                     )}
                     <Badge
                       label={selectedInvestment.completed_at
-                        ? `${Math.ceil((new Date(selectedInvestment.completed_at) - new Date(selectedInvestment.created_at)) / (1000 * 60 * 60 * 24))} Days`
-                        : `Running ${Math.ceil((new Date() - new Date(selectedInvestment.created_at)) / (1000 * 60 * 60 * 24))} Days`
+                        ? formatInvestmentDuration(selectedInvestment.created_at, selectedInvestment.completed_at)
+                        : `Running ${formatInvestmentDuration(selectedInvestment.created_at, getTodayDateString())}`
                       }
                       type="info"
                       size="small"
@@ -5232,6 +5320,25 @@ const SavingsTracker = ({ user }) => {
             </div>
 
             <div>
+              <label style={{ fontSize: '0.9rem', fontWeight: 700, display: 'block', marginBottom: '0.5rem', color: '#1E293B' }}>
+                Return Date
+              </label>
+              <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
+                <Calendar size={18} color="#2563EB" style={{ position: 'absolute', left: '0.85rem', pointerEvents: 'none' }} />
+                <input
+                  type="date"
+                  min={toDateInputValue(selectedInvestment.created_at)}
+                  value={completionForm.returnDate || getTodayDateString()}
+                  onChange={e => setCompletionForm({ ...completionForm, returnDate: e.target.value })}
+                  style={{ width: '100%', padding: '0.8rem 0.8rem 0.8rem 2.5rem', borderRadius: '12px', border: '1.5px solid #CBD5E1', fontFamily: 'inherit', fontWeight: 600, color: '#0F172A' }}
+                />
+              </div>
+              <div style={{ fontSize: '0.78rem', color: '#64748B', marginTop: '0.35rem' }}>
+                Started on <strong>{parseCalendarDate(selectedInvestment.created_at)?.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })}</strong>
+              </div>
+            </div>
+
+            <div>
               <label style={{ fontSize: '0.85rem', fontWeight: 700, display: 'block', marginBottom: '0.5rem', color: '#334155' }}>
                 Final Challenges & Lessons
               </label>
@@ -5248,13 +5355,28 @@ const SavingsTracker = ({ user }) => {
               const capital = selectedInvestment.allocated_amount || 0;
               const netProfit = totalReturned - capital;
               const newRemaining = remainingMoney + totalReturned;
+              const returnDateVal = completionForm.returnDate || getTodayDateString();
+              const durationLabel = formatInvestmentDuration(selectedInvestment.created_at, returnDateVal);
+              const startText = parseCalendarDate(selectedInvestment.created_at)?.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) || '';
+              const endText = parseCalendarDate(returnDateVal)?.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) || '';
 
               return (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
-                  <div style={{ background: netProfit >= 0 ? '#F0FDF4' : '#FEF2F2', padding: '1rem', borderRadius: '14px', border: `1px solid ${netProfit >= 0 ? '#BBF7D0' : '#FECACA'}` }}>
-                    <div style={{ fontSize: '0.75rem', fontWeight: 700, color: '#64748B', textTransform: 'uppercase', marginBottom: '0.25rem' }}>Calculated Net Profit</div>
-                    <div style={{ fontSize: '1.3rem', fontWeight: 800, color: netProfit >= 0 ? '#16A34A' : '#DC2626' }}>
-                      {netProfit >= 0 ? '+' : ''}{formatCurrency(netProfit)}
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.75rem' }}>
+                    <div style={{ background: netProfit >= 0 ? '#F0FDF4' : '#FEF2F2', padding: '1rem', borderRadius: '14px', border: `1px solid ${netProfit >= 0 ? '#BBF7D0' : '#FECACA'}` }}>
+                      <div style={{ fontSize: '0.7rem', fontWeight: 700, color: '#64748B', textTransform: 'uppercase', marginBottom: '0.25rem' }}>Calculated Net Profit</div>
+                      <div style={{ fontSize: '1.2rem', fontWeight: 800, color: netProfit >= 0 ? '#16A34A' : '#DC2626' }}>
+                        {netProfit >= 0 ? '+' : ''}{formatCurrency(netProfit)}
+                      </div>
+                    </div>
+                    <div style={{ background: '#EFF6FF', padding: '1rem', borderRadius: '14px', border: '1px solid #BFDBFE' }}>
+                      <div style={{ fontSize: '0.7rem', fontWeight: 700, color: '#1E40AF', textTransform: 'uppercase', marginBottom: '0.25rem' }}>Duration Lasted</div>
+                      <div style={{ fontSize: '1.1rem', fontWeight: 800, color: '#1D4ED8' }}>
+                        {durationLabel}
+                      </div>
+                      <div style={{ fontSize: '0.7rem', color: '#475569', marginTop: '0.15rem' }}>
+                        {startText} → {endText}
+                      </div>
                     </div>
                   </div>
 
@@ -5305,7 +5427,9 @@ const SavingsTracker = ({ user }) => {
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '1rem' }}>
                       <div>
                         <div style={{ fontWeight: 700, color: '#111827', fontSize: '1.05rem' }}>{inv.project_name}</div>
-                        <div style={{ fontSize: '0.75rem', color: '#6B7280', marginTop: '0.2rem' }}>Completed on {new Date(inv.completed_at).toLocaleDateString()}</div>
+                        <div style={{ fontSize: '0.75rem', color: '#6B7280', marginTop: '0.2rem' }}>
+                          Completed on {new Date(inv.completed_at).toLocaleDateString()} • Lasted {formatInvestmentDuration(inv.created_at, inv.completed_at)}
+                        </div>
                       </div>
                       <Badge label="Profit" type="success" size="small" />
                     </div>

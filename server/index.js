@@ -1803,10 +1803,24 @@ app.get('/api/savings/investments', checkAuth, async (req, res) => {
   res.json(investments);
 });
 
+// Normalize a YYYY-MM-DD or timestamp input into a valid DB timestamp string (midday avoids UTC/local day shifts).
+const normalizeInvestmentTimestamp = (raw) => {
+  if (!raw || typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return `${trimmed} 12:00:00`;
+  const parsed = new Date(trimmed);
+  if (Number.isNaN(parsed.getTime())) return null;
+  return parsed.toISOString();
+};
+
 app.post('/api/savings/investments', checkAuth, checkPaymentClerk, async (req, res) => {
-  const { project_name, allocated_amount, projected_profit, challenges, expected_days } = req.body;
-  const result = await db.prepare('INSERT INTO savings_investments (project_name, allocated_amount, projected_profit, challenges, expected_days) VALUES (?, ?, ?, ?, ?)')
-    .run(project_name, allocated_amount, projected_profit || 0, challenges || '', expected_days || null);
+  const { project_name, allocated_amount, projected_profit, challenges, expected_days, created_at } = req.body;
+  const startTimestamp = normalizeInvestmentTimestamp(created_at);
+  const result = startTimestamp
+    ? await db.prepare('INSERT INTO savings_investments (project_name, allocated_amount, projected_profit, challenges, expected_days, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+        .run(project_name, allocated_amount, projected_profit || 0, challenges || '', expected_days || null, startTimestamp)
+    : await db.prepare('INSERT INTO savings_investments (project_name, allocated_amount, projected_profit, challenges, expected_days) VALUES (?, ?, ?, ?, ?)')
+        .run(project_name, allocated_amount, projected_profit || 0, challenges || '', expected_days || null);
 
   const actor = await db.prepare('SELECT nickname, email FROM users WHERE id = ?').get(req.user.id);
   const actorName = actor ? (actor.nickname || actor.email.split('@')[0]) : 'Clerk';
@@ -1821,11 +1835,17 @@ app.delete('/api/savings/investments/:id', checkAuth, checkPaymentClerk, async (
 });
 
 app.put('/api/savings/investments/:id/status', checkAuth, checkPaymentClerk, async (req, res) => {
-  const { status, profit, challenges } = req.body;
+  const { status, profit, challenges, completed_at } = req.body;
   const netProfit = (profit !== undefined && profit !== null && !isNaN(profit)) ? parseFloat(profit) : 0;
   if (status === 'completed') {
-    await db.prepare('UPDATE savings_investments SET status = ?, completed_at = CURRENT_TIMESTAMP, profit = ?, projected_profit = ?, challenges = ? WHERE id = ?')
-      .run(status, netProfit, netProfit, challenges || '', req.params.id);
+    const completedTimestamp = normalizeInvestmentTimestamp(completed_at);
+    if (completedTimestamp) {
+      await db.prepare('UPDATE savings_investments SET status = ?, completed_at = ?, profit = ?, projected_profit = ?, challenges = ? WHERE id = ?')
+        .run(status, completedTimestamp, netProfit, netProfit, challenges || '', req.params.id);
+    } else {
+      await db.prepare('UPDATE savings_investments SET status = ?, completed_at = CURRENT_TIMESTAMP, profit = ?, projected_profit = ?, challenges = ? WHERE id = ?')
+        .run(status, netProfit, netProfit, challenges || '', req.params.id);
+    }
   } else {
     await db.prepare('UPDATE savings_investments SET status = ?, completed_at = NULL, profit = 0 WHERE id = ?').run(status, req.params.id);
   }
