@@ -1817,12 +1817,18 @@ const normalizeInvestmentTimestamp = (raw) => {
 
 app.post('/api/savings/investments', checkAuth, checkPaymentClerk, async (req, res) => {
   const { project_name, allocated_amount, projected_profit, challenges, notes, expected_days, created_at } = req.body;
+  const safeProjectedProfit = (projected_profit !== undefined && projected_profit !== null && projected_profit !== '' && !Number.isNaN(Number(projected_profit)))
+    ? parseFloat(projected_profit)
+    : 0;
+  const safeExpectedDays = (expected_days !== undefined && expected_days !== null && expected_days !== '' && !Number.isNaN(parseInt(expected_days, 10)))
+    ? parseInt(expected_days, 10)
+    : null;
   const startTimestamp = normalizeInvestmentTimestamp(created_at);
   const result = startTimestamp
     ? await db.prepare('INSERT INTO savings_investments (project_name, allocated_amount, projected_profit, challenges, notes, expected_days, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
-        .run(project_name, allocated_amount, projected_profit || 0, challenges || '', notes || '', expected_days || null, startTimestamp)
+        .run(project_name, allocated_amount, safeProjectedProfit, challenges || '', notes || '', safeExpectedDays, startTimestamp)
     : await db.prepare('INSERT INTO savings_investments (project_name, allocated_amount, projected_profit, challenges, notes, expected_days) VALUES (?, ?, ?, ?, ?, ?)')
-        .run(project_name, allocated_amount, projected_profit || 0, challenges || '', notes || '', expected_days || null);
+        .run(project_name, allocated_amount, safeProjectedProfit, challenges || '', notes || '', safeExpectedDays);
 
   const actor = await db.prepare('SELECT nickname, email FROM users WHERE id = ?').get(req.user.id);
   const actorName = actor ? (actor.nickname || actor.email.split('@')[0]) : 'Clerk';

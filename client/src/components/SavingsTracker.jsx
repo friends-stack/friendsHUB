@@ -793,18 +793,27 @@ const SavingsTracker = ({ user }) => {
   };
 
   const handleAddInvestment = async () => {
-    if (!investmentForm.projectName || !investmentForm.allocatedAmount) return;
+    if (!investmentForm.projectName?.trim() || !investmentForm.allocatedAmount || Number(investmentForm.allocatedAmount) <= 0) {
+      showToast('Please enter Project Name and Capital to Deploy');
+      return;
+    }
     const chosenStartDate = investmentForm.startDate || getTodayDateString();
     const startLabel = parseCalendarDate(chosenStartDate)?.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) || chosenStartDate;
+    const parsedProfit = investmentForm.projectedProfit !== '' && investmentForm.projectedProfit !== null && !Number.isNaN(Number(investmentForm.projectedProfit))
+      ? Number(investmentForm.projectedProfit)
+      : 0;
+    const parsedExpectedMonths = investmentForm.expectedDays !== '' && investmentForm.expectedDays !== null && !Number.isNaN(parseInt(investmentForm.expectedDays, 10))
+      ? parseInt(investmentForm.expectedDays, 10)
+      : null;
     confirmAction("New Investment", `Are you sure you want to record an expense of ${formatCurrency(investmentForm.allocatedAmount)} for ${investmentForm.projectName} starting on ${startLabel}?`, async () => {
       try {
         await axios.post(`${API_BASE}/api/savings/investments`, {
-          project_name: investmentForm.projectName,
-          allocated_amount: investmentForm.allocatedAmount,
-          projected_profit: investmentForm.projectedProfit || 0,
+          project_name: investmentForm.projectName.trim(),
+          allocated_amount: Number(investmentForm.allocatedAmount),
+          projected_profit: parsedProfit,
           challenges: investmentForm.challenges || '',
           notes: investmentForm.notes || '',
-          expected_days: investmentForm.expectedDays || null,
+          expected_days: parsedExpectedMonths,
           created_at: `${chosenStartDate} 12:00:00`
         }, { headers: { Authorization: `Bearer ${localStorage.getItem('token')}` } });
         await fetchAllData();
@@ -5157,8 +5166,8 @@ const SavingsTracker = ({ user }) => {
               <div style={{ fontSize: '0.8rem', color: '#D97706', marginTop: '0.35rem', fontWeight: 600 }}>Available in Remaining Money: {formatCurrency(remainingMoney)}</div>
             </div>
             <div>
-              <label style={{ fontSize: '0.9rem', fontWeight: 600, display: 'block', marginBottom: '0.5rem' }}>Expected Profit (ETB)</label>
-              <input type="number" placeholder="1000" value={investmentForm.projectedProfit} onChange={e => setInvestmentForm({ ...investmentForm, projectedProfit: e.target.value })} style={{ width: '100%', padding: '0.8rem', borderRadius: '12px', border: '1px solid #E5E7EB' }} />
+              <label style={{ fontSize: '0.9rem', fontWeight: 600, display: 'block', marginBottom: '0.5rem' }}>Expected Profit (ETB) (Optional)</label>
+              <input type="number" placeholder="Optional (e.g., 1000)" value={investmentForm.projectedProfit} onChange={e => setInvestmentForm({ ...investmentForm, projectedProfit: e.target.value })} style={{ width: '100%', padding: '0.8rem', borderRadius: '12px', border: '1px solid #E5E7EB' }} />
             </div>
             <div>
               <label style={{ fontSize: '0.9rem', fontWeight: 600, display: 'block', marginBottom: '0.5rem' }}>Investment Start Date</label>
@@ -5176,8 +5185,8 @@ const SavingsTracker = ({ user }) => {
               </div>
             </div>
             <div>
-              <label style={{ fontSize: '0.9rem', fontWeight: 600, display: 'block', marginBottom: '0.5rem' }}>Expected Duration (Months)</label>
-              <input type="number" min="1" placeholder="e.g., 3" value={investmentForm.expectedDays} onChange={e => setInvestmentForm({ ...investmentForm, expectedDays: e.target.value })} style={{ width: '100%', padding: '0.8rem', borderRadius: '12px', border: '1px solid #E5E7EB' }} />
+              <label style={{ fontSize: '0.9rem', fontWeight: 600, display: 'block', marginBottom: '0.5rem' }}>Expected Duration (Months) (Optional)</label>
+              <input type="number" min="1" placeholder="Optional (e.g., 3)" value={investmentForm.expectedDays} onChange={e => setInvestmentForm({ ...investmentForm, expectedDays: e.target.value })} style={{ width: '100%', padding: '0.8rem', borderRadius: '12px', border: '1px solid #E5E7EB' }} />
             </div>
             <div>
               <label style={{ fontSize: '0.9rem', fontWeight: 600, display: 'block', marginBottom: '0.5rem' }}>Notes (Optional)</label>
