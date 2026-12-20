@@ -91,7 +91,28 @@ CREATE TABLE IF NOT EXISTS savings_transactions (
   type TEXT NOT NULL,
   notes TEXT,
   confirmed_by TEXT,
+  due_date TEXT,
   created_at TIMESTAMP DEFAULT now()
+);
+
+-- 8b. Weekly Contribution Tracking table (per member per Saturday)
+CREATE TABLE IF NOT EXISTS savings_weekly_records (
+  id BIGSERIAL PRIMARY KEY,
+  member_id INTEGER NOT NULL,
+  due_date TEXT NOT NULL,
+  expected_amount NUMERIC NOT NULL,
+  paid_amount NUMERIC DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'pending',
+  manually_marked INTEGER DEFAULT 0,
+  missed_marked_at TIMESTAMP,
+  paid_at TIMESTAMP,
+  missed_tx_id INTEGER,
+  paid_tx_id INTEGER,
+  notes TEXT,
+  updated_by TEXT,
+  created_at TIMESTAMP DEFAULT now(),
+  updated_at TIMESTAMP DEFAULT now(),
+  UNIQUE(member_id, due_date)
 );
 
 -- 9. Savings Configuration table
@@ -251,6 +272,7 @@ ALTER TABLE IF EXISTS reactions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE IF EXISTS memories ENABLE ROW LEVEL SECURITY;
 ALTER TABLE IF EXISTS savings_members ENABLE ROW LEVEL SECURITY;
 ALTER TABLE IF EXISTS savings_transactions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE IF EXISTS savings_weekly_records ENABLE ROW LEVEL SECURITY;
 ALTER TABLE IF EXISTS savings_config ENABLE ROW LEVEL SECURITY;
 ALTER TABLE IF EXISTS savings_investments ENABLE ROW LEVEL SECURITY;
 ALTER TABLE IF EXISTS savings_cycles ENABLE ROW LEVEL SECURITY;

@@ -157,13 +157,24 @@ const calculateFinancialTotals = async (db) => {
       const pRow = await db.prepare(
         "SELECT COALESCE(SUM(amount::numeric), 0) as t FROM savings_transactions WHERE member_id = ? AND type = 'payment'"
       ).get(m.id);
-      const expRow = await db.prepare(
-        "SELECT COALESCE(SUM(amount::numeric), 0) as t FROM savings_transactions WHERE member_id = ? AND type IN ('missed', 'expected')"
-      ).get(m.id);
-
       const paid = parseFloat(pRow?.t || 0);
-      const expected = parseFloat(expRow?.t || 0);
-      const debt = Math.max(0, expected - paid);
+
+      let debt = 0;
+      let expected = 0;
+      try {
+        const wRow = await db.prepare(
+          "SELECT COALESCE(SUM(expected_amount::numeric - COALESCE(paid_amount::numeric, 0)), 0) as debt, COALESCE(SUM(expected_amount::numeric), 0) as exp FROM savings_weekly_records WHERE member_id = ? AND status = 'missed'"
+        ).get(m.id);
+        debt = Math.max(0, parseFloat(wRow?.debt || 0));
+        expected = parseFloat(wRow?.exp || 0);
+      } catch (wErr) {
+        const expRow = await db.prepare(
+          "SELECT COALESCE(SUM(amount::numeric), 0) as t FROM savings_transactions WHERE member_id = ? AND type IN ('missed', 'expected')"
+        ).get(m.id);
+        expected = parseFloat(expRow?.t || 0);
+        debt = Math.max(0, expected - paid);
+      }
+
       totalOutstandingMissed += debt;
 
       memberDebts.push({
@@ -231,6 +242,15 @@ const calculateFinancialTotals = async (db) => {
 const calculateMemberMissed = async (db, memberId) => {
   if (!memberId) return 0;
   try {
+    try {
+      const wRow = await db.prepare(
+        "SELECT COALESCE(SUM(expected_amount::numeric - COALESCE(paid_amount::numeric, 0)), 0) as debt FROM savings_weekly_records WHERE member_id = ? AND status = 'missed'"
+      ).get(memberId);
+      if (wRow && wRow.debt !== undefined && wRow.debt !== null) {
+        return Math.max(0, parseFloat(wRow.debt || 0));
+      }
+    } catch (wErr) { }
+
     const pRow = await db.prepare(
       "SELECT COALESCE(SUM(amount::numeric), 0) as t FROM savings_transactions WHERE member_id = ? AND type = 'payment'"
     ).get(memberId);

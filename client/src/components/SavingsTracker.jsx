@@ -150,6 +150,8 @@ const SavingsTracker = ({ user }) => {
   const [cashDate, setCashDate] = useState('');
   const [cashTime, setCashTime] = useState('');
   const [cashNotes, setCashNotes] = useState('');
+  const [cashDueDate, setCashDueDate] = useState('');
+  const [weeklyMissedModal, setWeeklyMissedModal] = useState({ isOpen: false, member: null, dueDate: '', amount: '', notes: '' });
 
   // Cycle History & Super Admin Reset State
   const [cycles, setCycles] = useState([]);
@@ -158,12 +160,35 @@ const SavingsTracker = ({ user }) => {
   const [showCycleHistoryModal, setShowCycleHistoryModal] = useState(false);
   const [selectedCycleSnapshot, setSelectedCycleSnapshot] = useState(null);
 
+  const getNearestSaturdayDateStr = (dateStr) => {
+    const base = dateStr || getTodayDateString();
+    const parts = base.split('-');
+    if (parts.length !== 3) return base;
+    const d = new Date(Date.UTC(parseInt(parts[0], 10), parseInt(parts[1], 10) - 1, parseInt(parts[2], 10)));
+    const dow = d.getUTCDay();
+    const offset = dow === 6 ? 0 : (6 - dow);
+    d.setUTCDate(d.getUTCDate() + offset);
+    return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
+  };
+
+  const formatSatDateLabel = (satStr) => {
+    if (!satStr) return '';
+    const parts = String(satStr).split('-');
+    if (parts.length !== 3) return satStr;
+    const dt = new Date(Date.UTC(parseInt(parts[0], 10), parseInt(parts[1], 10) - 1, parseInt(parts[2], 10)));
+    if (isNaN(dt.getTime())) return satStr;
+    return dt.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' });
+  };
+
   const handleOpenCashEntry = (initialMode = 'Cash In', memberId = null) => {
     setCashMode(initialMode);
     setCashAmount('');
     setCashNotes('');
-    setCashDate(getTodayDateString());
+    const todayStr = getTodayDateString();
+    setCashDate(todayStr);
     setCashTime(getNowTimeString());
+    const targetMember = (memberId ? members.find(m => String(m.id) === String(memberId)) : members?.[0]) || null;
+    setCashDueDate(targetMember?.current_saturday_date || getNearestSaturdayDateStr(todayStr));
     if (memberId) {
       setCashMemberId(memberId);
     } else if (members && members.length > 0) {
@@ -228,6 +253,7 @@ const SavingsTracker = ({ user }) => {
             amount: parseFloat(cashAmount),
             type: typeParam,
             created_at: createdAtParam,
+            due_date: cashMode === 'Cash Out' && cashDueDate ? cashDueDate : undefined,
             notes: finalNotes || undefined
           }, { headers: { Authorization: `Bearer ${localStorage.getItem('token')}` } });
 
@@ -237,7 +263,7 @@ const SavingsTracker = ({ user }) => {
           const formattedTotalWealth = formatCurrency(updatedTotalWealth);
           const signerName = user?.nickname || 'Admin';
 
-          const currentDebt = selectedM ? Math.max(0, (selectedM.total_expected || 0) - (selectedM.total_paid || 0)) : 0;
+          const currentDebt = selectedM ? Math.max(0, Number(selectedM.missed_carry_forward ?? Math.max(0, (selectedM.total_expected || 0) - (selectedM.total_paid || 0)))) : 0;
           const addedMissed = cashMode === 'Cash Out' ? parseFloat(cashAmount) : 0;
           const addedPaid = cashMode === 'Cash In' ? parseFloat(cashAmount) : 0;
           const updatedMemberMissed = Math.max(0, currentDebt + addedMissed - addedPaid);
@@ -258,6 +284,67 @@ const SavingsTracker = ({ user }) => {
         }
       }
     );
+  };
+
+  const handleMarkWeekPaid = (member, weekRecord) => {
+    if (!member || !weekRecord) return;
+    const rem = Number(weekRecord.remaining_amount ?? weekRecord.expected_amount ?? (member.weekly_rate || 200));
+    const dateLabel = formatSatDateLabel(weekRecord.due_date);
+    confirmAction(
+      weekRecord.status === 'missed' ? "Record Late Payment & Mark Paid" : "Mark Saturday as Paid",
+      `Record a single ${formatCurrency(rem)} payment for ${member.name} to mark ${dateLabel} as PAID and recalculate the carried balance without duplicating payments?`,
+      async () => {
+        try {
+          const res = await axios.post(`${API_BASE}/api/savings/weekly/mark-paid`, {
+            member_id: member.id,
+            due_date: weekRecord.due_date,
+            amount: rem,
+            record_payment: true
+          }, { headers: { Authorization: `Bearer ${localStorage.getItem('token')}` } });
+          setConfirmation(prev => ({ ...prev, isOpen: false }));
+          if (res.data?.already_paid) {
+            showToast("This week was already marked paid (no duplicate created).");
+          } else {
+            showSuccess(`✅ Marked ${dateLabel} as PAID (${formatCurrency(rem)}) for ${member.name}! Outstanding balance updated.`);
+          }
+          await fetchAllData(true);
+        } catch (err) {
+          showToast(err.response?.data?.error || "Error updating weekly status");
+        }
+      },
+      "Yes, Mark Paid",
+      "Cancel"
+    );
+  };
+
+  const openWeeklyMissedModal = (member, dueDate = null) => {
+    const rate = member?.weekly_rate || config.weekly_amount || 200;
+    setWeeklyMissedModal({
+      isOpen: true,
+      member,
+      dueDate: dueDate || member?.current_saturday_date || getNearestSaturdayDateStr(getTodayDateString()),
+      amount: String(rate),
+      notes: ''
+    });
+  };
+
+  const handleSubmitWeeklyMissed = async (e) => {
+    e.preventDefault();
+    const { member, dueDate, amount, notes } = weeklyMissedModal;
+    if (!member || !dueDate) return;
+    try {
+      await axios.post(`${API_BASE}/api/savings/weekly/mark-missed`, {
+        member_id: member.id,
+        due_date: dueDate,
+        amount: parseFloat(amount) || member.weekly_rate || config.weekly_amount || 200,
+        notes: notes || undefined
+      }, { headers: { Authorization: `Bearer ${localStorage.getItem('token')}` } });
+      setWeeklyMissedModal({ isOpen: false, member: null, dueDate: '', amount: '', notes: '' });
+      showSuccess(`🔴 Marked Saturday ${formatSatDateLabel(dueDate)} as MISSED for ${member.name}. Amount carried forward to next Saturday.`);
+      await fetchAllData(true);
+    } catch (err) {
+      showToast(err.response?.data?.error || "Error marking Saturday as missed");
+    }
   };
 
   const handleResetCycle = async () => {
@@ -448,22 +535,35 @@ const SavingsTracker = ({ user }) => {
       setMembers(newMembers);
       setCycles(newCycles);
 
-      const memberPayments = {};
-      historyData.forEach(h => {
-        if (h.type === 'payment') memberPayments[h.member_id] = (memberPayments[h.member_id] || 0) + h.amount;
+      const memberRecordStatusByTxId = {};
+      newMembers.forEach(m => {
+        (m.weekly_records || []).forEach(wr => {
+          if (wr.missed_tx_id) memberRecordStatusByTxId[String(wr.missed_tx_id)] = wr;
+        });
+      });
+
+      const memberTrackedPayments = {};
+      newMembers.forEach(m => {
+        memberTrackedPayments[m.id] = Number(m.tracked_paid ?? m.total_paid ?? 0);
       });
 
       const expsByMember = {};
       historyData.forEach(h => {
         if (h.type !== 'payment') {
-          if (!expsByMember[h.member_id]) expsByMember[h.member_id] = [];
-          expsByMember[h.member_id].push(h);
+          if (memberRecordStatusByTxId[String(h.id)]) {
+            const wr = memberRecordStatusByTxId[String(h.id)];
+            h.paymentStatus = wr.status === 'paid' ? 'paid' : wr.status === 'partial' ? 'partial' : 'unpaid';
+            h.coveredAmount = Number(wr.paid_amount || 0);
+          } else {
+            if (!expsByMember[h.member_id]) expsByMember[h.member_id] = [];
+            expsByMember[h.member_id].push(h);
+          }
         }
       });
 
       Object.keys(expsByMember).forEach(mId => {
         expsByMember[mId].sort((a, b) => new Date(a.created_at) - new Date(b.created_at));
-        let available = memberPayments[mId] || 0;
+        let available = memberTrackedPayments[mId] || 0;
         expsByMember[mId].forEach(exp => {
           if (available >= exp.amount) {
             exp.paymentStatus = 'paid';
@@ -973,32 +1073,43 @@ const SavingsTracker = ({ user }) => {
   const totalPool = totalSaving;
 
   // GENUINE LOGIC PROCESSING
-  const weeklyRate = config.weekly_amount || 300;
+  const weeklyRate = config.weekly_amount || 200;
   const processedMembers = members.map(m => {
-    // Expected requirement for today's Saturday is at least 1 weeklyRate if payments or expected records exist
-    const expectedBase = (m.total_expected > 0) ? m.total_expected : (m.total_paid > 0 ? weeklyRate : 0);
-    const effectiveExpected = Math.max(expectedBase, m.total_expected || 0);
+    const serverRate = m.weekly_rate || weeklyRate;
+    const hasWeeklyModel = typeof m.missed_carry_forward === 'number' || typeof m.net_diff === 'number';
 
-    const currentDebt = Math.max(0, (m.total_expected || 0) - (m.total_paid || 0));
+    const currentDebt = hasWeeklyModel
+      ? Math.max(0, Number(m.missed_carry_forward || 0))
+      : Math.max(0, (m.total_expected || 0) - (m.total_paid || 0));
 
-    // Auto advance calculation
-    const autoAdvanceBalance = Math.max(0, (m.total_paid || 0) - effectiveExpected);
+    // Auto advance calculation (additional / extra contributions)
+    const autoAdvanceBalance = hasWeeklyModel
+      ? Math.max(0, Number(m.surplus_amount || 0))
+      : Math.max(0, (m.total_paid || 0) - Math.max((m.total_expected > 0) ? m.total_expected : (m.total_paid > 0 ? serverRate : 0), m.total_expected || 0));
 
     // Check if superadmin manual override exists
     const isOverridden = m.custom_advance_balance !== null && m.custom_advance_balance !== undefined && !isNaN(m.custom_advance_balance);
     const advanceBalance = isOverridden ? parseFloat(m.custom_advance_balance) : autoAdvanceBalance;
-    const advanceWeeks = Math.floor(advanceBalance / weeklyRate);
-    const genuineBalance = (m.total_paid || 0) - (m.total_expected > 0 ? m.total_expected : weeklyRate);
+    const advanceWeeks = Math.floor(advanceBalance / serverRate);
+    const missedCarryForward = hasWeeklyModel ? Number(m.missed_carry_forward || 0) : currentDebt;
+    const currentSaturdayRemaining = hasWeeklyModel ? Number(m.current_saturday_remaining ?? serverRate) : serverRate;
+    const expectedThisSaturday = hasWeeklyModel ? Number(m.expected_this_saturday ?? (missedCarryForward + currentSaturdayRemaining)) : (missedCarryForward + currentSaturdayRemaining);
+    const netDiff = currentDebt > 0 ? -currentDebt : (advanceBalance > 0 ? advanceBalance : 0);
+    const genuineBalance = netDiff;
 
     return {
       ...m,
       genuineBalance,
       currentDebt,
+      missedCarryForward,
+      currentSaturdayRemaining,
+      expectedThisSaturday,
+      netDiff,
       autoAdvanceBalance,
       advanceBalance,
       advanceWeeks,
       isOverridden,
-      effectiveExpected,
+      effectiveExpected: expectedThisSaturday,
       totalExpectedRequirement: m.total_expected
     };
   });
@@ -1341,6 +1452,19 @@ const SavingsTracker = ({ user }) => {
                           <div style={{ fontSize: '0.6rem', color: '#64748b', fontWeight: 600, whiteSpace: 'nowrap' }}>
                             Paid {formatCurrency(m.total_paid)}
                           </div>
+                          {m.currentDebt > 0 ? (
+                            <div style={{ fontSize: '0.62rem', fontWeight: 800, color: '#dc2626', whiteSpace: 'nowrap', marginTop: '1px' }}>
+                              −{formatCurrency(m.currentDebt)}
+                            </div>
+                          ) : (m.advanceBalance || 0) > 0 ? (
+                            <div style={{ fontSize: '0.62rem', fontWeight: 800, color: '#16a34a', whiteSpace: 'nowrap', marginTop: '1px' }}>
+                              +{formatCurrency(m.advanceBalance)}
+                            </div>
+                          ) : (
+                            <div style={{ fontSize: '0.56rem', fontWeight: 600, color: '#64748b', whiteSpace: 'nowrap', marginTop: '1px' }}>
+                              Up to date
+                            </div>
+                          )}
                         </div>
                       </div>
                     ))}
@@ -2075,17 +2199,25 @@ const SavingsTracker = ({ user }) => {
 
                               {/* Right: Current Balance + Status Pill */}
                               <div style={{ flex: '1 1 0', minWidth: 0 }}>
-                                <div style={{ fontSize: '0.62rem', color: '#475569', fontWeight: 600 }}>Current Balance</div>
-                                <div style={{ fontSize: '0.78rem', fontWeight: 900, color: isDebt ? '#dc2626' : '#15803d', lineHeight: 1.15, whiteSpace: 'nowrap' }}>
-                                  {isDebt ? formatCurrency(m.currentDebt) : formatCurrency(0)}
+                                <div style={{ fontSize: '0.62rem', color: '#475569', fontWeight: 600 }}>Balance / Status</div>
+                                <div style={{
+                                  fontSize: '0.78rem',
+                                  fontWeight: 900,
+                                  color: isDebt ? '#dc2626' : ((m.advanceBalance || 0) > 0 ? '#16a34a' : '#475569'),
+                                  lineHeight: 1.15,
+                                  whiteSpace: 'nowrap'
+                                }}>
+                                  {isDebt
+                                    ? `−${formatCurrency(m.currentDebt)}`
+                                    : ((m.advanceBalance || 0) > 0 ? `+${formatCurrency(m.advanceBalance)}` : formatCurrency(0))}
                                 </div>
                                 <div style={{
                                   display: 'inline-flex',
                                   alignItems: 'center',
                                   gap: '0.2rem',
                                   marginTop: '0.2rem',
-                                  background: isDebt ? '#fee2e2' : '#dcfce7',
-                                  color: isDebt ? '#dc2626' : '#15803d',
+                                  background: isDebt ? '#fee2e2' : ((m.advanceBalance || 0) > 0 ? '#dcfce7' : '#f1f5f9'),
+                                  color: isDebt ? '#dc2626' : ((m.advanceBalance || 0) > 0 ? '#15803d' : '#475569'),
                                   borderRadius: '999px',
                                   padding: '0.12rem 0.45rem',
                                   fontSize: '0.58rem',
@@ -2093,7 +2225,7 @@ const SavingsTracker = ({ user }) => {
                                   whiteSpace: 'nowrap'
                                 }}>
                                   {isDebt ? <AlertCircle size={10} /> : <CheckCircle size={10} />}
-                                  <span>{isDebt ? 'In Debt' : 'Up to date'}</span>
+                                  <span>{isDebt ? 'Missed' : ((m.advanceBalance || 0) > 0 ? `+${m.advanceWeeks || 1} Sat Extra` : 'Normal')}</span>
                                 </div>
                               </div>
 
@@ -2272,20 +2404,21 @@ const SavingsTracker = ({ user }) => {
                           </h2>
                           <VerifiedBadge size={16} />
                         </div>
-                        <div style={{
-                          display: 'inline-flex',
-                          alignItems: 'center',
-                          gap: '0.35rem',
-                          background: isOnTrack ? '#fef9c3' : '#fee2e2',
-                          color: isOnTrack ? '#854d0e' : '#b91c1c',
-                          padding: '0.15rem 0.55rem',
-                          borderRadius: '999px',
-                          fontSize: '0.7rem',
-                          fontWeight: 700,
-                          marginTop: '0.28rem'
-                        }}>
-                          <span style={{ width: '6px', height: '6px', borderRadius: '50%', background: isOnTrack ? '#ca8a04' : '#dc2626' }} />
-                          {isOnTrack ? 'On track' : 'In debt'}
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', flexWrap: 'wrap', marginTop: '0.28rem' }}>
+                          <div style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: '0.35rem',
+                            background: isOnTrack ? ((m.advanceBalance || 0) > 0 ? '#dcfce7' : '#fef9c3') : '#fee2e2',
+                            color: isOnTrack ? ((m.advanceBalance || 0) > 0 ? '#15803d' : '#854d0e') : '#b91c1c',
+                            padding: '0.15rem 0.55rem',
+                            borderRadius: '999px',
+                            fontSize: '0.7rem',
+                            fontWeight: 700
+                          }}>
+                            <span style={{ width: '6px', height: '6px', borderRadius: '50%', background: isOnTrack ? ((m.advanceBalance || 0) > 0 ? '#16a34a' : '#ca8a04') : '#dc2626' }} />
+                            {isOnTrack ? ((m.advanceBalance || 0) > 0 ? `Additional (+${formatCurrency(m.advanceBalance)})` : 'On track') : `Missed (−${formatCurrency(m.currentDebt)})`}
+                          </div>
                         </div>
                         <div style={{ display: 'flex', alignItems: 'center', gap: '0.3rem', color: '#64748b', fontSize: '0.72rem', fontWeight: 500, marginTop: '0.28rem' }}>
                           <Calendar size={12} color="#94a3b8" style={{ flexShrink: 0 }} />
@@ -2324,48 +2457,54 @@ const SavingsTracker = ({ user }) => {
                       <div style={{ width: '30px', height: '30px', borderRadius: '9px', background: '#dbeafe', display: 'flex', alignItems: 'center', justifyContent: 'center', marginBottom: '0.5rem' }}>
                         <BarChart3 size={16} color="#2563eb" />
                       </div>
-                      <div style={{ fontSize: '0.64rem', fontWeight: 800, color: '#64748b', letterSpacing: '0.03em' }}>TOTAL EXPECTED</div>
-                      <div style={{ fontSize: 'clamp(0.95rem, 4.2vw, 1.15rem)', fontWeight: 900, color: isOnTrack ? '#2563eb' : '#dc2626', marginTop: '0.2rem', whiteSpace: 'nowrap' }}>
-                        {isOnTrack ? 'Fully Paid' : formatCurrency(m.currentDebt)}
+                      <div style={{ fontSize: '0.64rem', fontWeight: 800, color: '#64748b', letterSpacing: '0.03em' }}>EXPECTED THIS SAT</div>
+                      <div style={{ fontSize: 'clamp(0.95rem, 4.2vw, 1.15rem)', fontWeight: 900, color: (m.missedCarryForward || 0) > 0 ? '#dc2626' : (m.expectedThisSaturday === 0 ? '#16a34a' : '#2563eb'), marginTop: '0.2rem', whiteSpace: 'nowrap' }}>
+                        {formatCurrency(m.expectedThisSaturday || 0)}
                       </div>
                       <div style={{ fontSize: '0.66rem', color: '#64748b', marginTop: '0.15rem' }}>
-                        {isOnTrack ? 'Up to date ✓' : `Debt (ETB ${weeklyRate}/wk)`}
+                        {(m.missedCarryForward || 0) > 0
+                          ? `${formatCurrency(m.missedCarryForward)} missed + ${formatCurrency(m.currentSaturdayRemaining || 0)} Sat`
+                          : (m.expectedThisSaturday === 0 ? 'Covered for Saturday ✓' : `${formatCurrency(m.weekly_rate || weeklyRate)} due Sat`)}
+                      </div>
+                    </div>
+
+                    <div style={{
+                      background: isOnTrack ? 'white' : '#fff1f2',
+                      borderRadius: '16px',
+                      padding: '0.85rem',
+                      border: `1px solid ${isOnTrack ? '#e2e8f0' : '#fecdd3'}`,
+                      boxShadow: '0 2px 6px rgba(0,0,0,0.02)'
+                    }}>
+                      <div style={{ fontSize: '0.64rem', fontWeight: 800, color: isOnTrack ? '#64748b' : '#b91c1c', letterSpacing: '0.03em' }}>MISSED / OWED</div>
+                      <div style={{ fontSize: 'clamp(0.95rem, 4.2vw, 1.15rem)', fontWeight: 900, color: isOnTrack ? '#475569' : '#dc2626', marginTop: '0.2rem', whiteSpace: 'nowrap' }}>
+                        {isOnTrack ? formatCurrency(0) : `−${formatCurrency(m.currentDebt)}`}
+                      </div>
+                      <div style={{ fontSize: '0.66rem', color: isOnTrack ? '#64748b' : '#991b1b', marginTop: '0.15rem' }}>
+                        {isOnTrack ? '0 missed Saturdays' : `${m.missed_weeks_count || (m.outstanding_records?.length || 1)} missed week(s)`}
                       </div>
                     </div>
 
                     <div
                       onClick={isSuperAdmin ? () => handleEditAdvanceBalance(m) : undefined}
                       style={{
-                        gridColumn: '1 / -1',
-                        background: 'white',
+                        background: (m.advanceBalance || 0) > 0 ? '#f0fdf4' : 'white',
                         borderRadius: '16px',
-                        padding: '0.85rem 0.95rem',
-                        border: '1px solid #e2e8f0',
+                        padding: '0.85rem',
+                        border: `1px solid ${(m.advanceBalance || 0) > 0 ? '#bbf7d0' : '#e2e8f0'}`,
                         boxShadow: '0 2px 6px rgba(0,0,0,0.02)',
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        gap: '0.75rem',
                         cursor: isSuperAdmin ? 'pointer' : 'default'
                       }}
                     >
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem', minWidth: 0 }}>
-                        <div style={{ width: '34px', height: '34px', borderRadius: '10px', background: '#f3e8ff', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
-                          <Coins size={17} color="#7c3aed" />
-                        </div>
-                        <div style={{ minWidth: 0 }}>
-                          <div style={{ fontSize: '0.66rem', fontWeight: 800, color: '#64748b', letterSpacing: '0.03em' }}>
-                            {m.isOverridden || isSuperAdmin ? 'STORED ADVANCE SAVINGS ✏️' : 'STORED ADVANCE SAVINGS'}
-                          </div>
-                          <div style={{ fontSize: '0.68rem', color: '#64748b', marginTop: '0.1rem' }}>
-                            {(m.advanceBalance || 0) > 0
-                              ? `Covers ${m.advanceWeeks || Math.floor((m.advanceBalance || 0) / weeklyRate)} next Sat(s)${isSuperAdmin ? ' (Tap to edit)' : ''}`
-                              : (isSuperAdmin ? '0 advance Saturdays (Tap to edit)' : '0 advance Saturdays')}
-                          </div>
-                        </div>
+                      <div style={{ fontSize: '0.64rem', fontWeight: 800, color: '#64748b', letterSpacing: '0.03em' }}>
+                        {isSuperAdmin ? 'ADDITIONAL / ADV ✏️' : 'ADDITIONAL / ADV'}
                       </div>
-                      <div style={{ fontSize: '1.05rem', fontWeight: 900, color: '#2563eb', whiteSpace: 'nowrap', flexShrink: 0 }}>
-                        {formatCurrency(m.advanceBalance || 0)}
+                      <div style={{ fontSize: 'clamp(0.95rem, 4.2vw, 1.15rem)', fontWeight: 900, color: (m.advanceBalance || 0) > 0 ? '#16a34a' : '#64748b', marginTop: '0.2rem', whiteSpace: 'nowrap' }}>
+                        {(m.advanceBalance || 0) > 0 ? `+${formatCurrency(m.advanceBalance)}` : formatCurrency(0)}
+                      </div>
+                      <div style={{ fontSize: '0.66rem', color: '#64748b', marginTop: '0.15rem' }}>
+                        {(m.advanceBalance || 0) > 0
+                          ? `Covers ${m.advanceWeeks || Math.floor((m.advanceBalance || 0) / weeklyRate)} extra Sat(s)`
+                          : (isSuperAdmin ? '0 extra (Tap edit)' : '0 extra Saturdays')}
                       </div>
                     </div>
                   </div>
@@ -2424,6 +2563,17 @@ const SavingsTracker = ({ user }) => {
                       </button>
                     </div>
                   )}
+
+                  {/* Weekly Contribution Tracking & Missed Management */}
+                  <WeeklyTrackingPanel
+                    member={m}
+                    weeklyRate={m.weekly_rate || weeklyRate}
+                    formatCurrency={formatCurrency}
+                    formatSatDateLabel={formatSatDateLabel}
+                    isPaymentManager={isPaymentManager}
+                    onMarkPaid={handleMarkWeekPaid}
+                    onOpenMarkMissed={openWeeklyMissedModal}
+                  />
 
                   {/* Mobile Contribution History */}
                   <div style={{ background: 'white', padding: '0.9rem', borderRadius: '18px', border: '1px solid #e2e8f0', boxShadow: '0 2px 8px rgba(0,0,0,0.02)' }}>
@@ -2721,9 +2871,24 @@ const SavingsTracker = ({ user }) => {
                       <h2 style={{ margin: 0, fontSize: '1.4rem', fontWeight: 800, color: '#064E3B', lineHeight: 1.2, fontFamily: "'Outfit', 'Inter', sans-serif" }}>
                         {m.name}
                       </h2>
-                      <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.4rem', background: '#FEF9C3', color: '#854D0E', padding: '0.15rem 0.65rem', borderRadius: '50px', fontSize: '0.75rem', fontWeight: 700, width: 'fit-content' }}>
-                        <span style={{ width: '6px', height: '6px', borderRadius: '50%', background: '#CA8A04' }} />
-                        {isOnTrack ? 'On track' : 'In debt'}
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', flexWrap: 'wrap' }}>
+                        <div style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '0.4rem',
+                          background: isOnTrack ? ((m.advanceBalance || 0) > 0 ? '#DCFCE7' : '#FEF9C3') : '#FEE2E2',
+                          color: isOnTrack ? ((m.advanceBalance || 0) > 0 ? '#15803D' : '#854D0E') : '#DC2626',
+                          padding: '0.15rem 0.65rem',
+                          borderRadius: '50px',
+                          fontSize: '0.75rem',
+                          fontWeight: 700,
+                          width: 'fit-content'
+                        }}>
+                          <span style={{ width: '6px', height: '6px', borderRadius: '50%', background: isOnTrack ? ((m.advanceBalance || 0) > 0 ? '#16A34A' : '#CA8A04') : '#DC2626' }} />
+                          {isOnTrack
+                            ? ((m.advanceBalance || 0) > 0 ? `Additional (+${formatCurrency(m.advanceBalance)})` : 'On track')
+                            : `Missed (−${formatCurrency(m.currentDebt)})`}
+                        </div>
                       </div>
                       <div style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', color: '#64748B', fontSize: '0.78rem', fontWeight: 500, marginTop: '0.1rem' }}>
                         <Calendar size={13} color="#94A3B8" />
@@ -2733,8 +2898,8 @@ const SavingsTracker = ({ user }) => {
                   </div>
                 </div>
 
-                {/* 3 StatCards with Soft Circular Icons matching screenshot */}
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '0.65rem' }}>
+                {/* 4 StatCards: Paid, Expected This Saturday, Missed/Owed, Additional/Advance */}
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(175px, 1fr))', gap: '0.65rem' }}>
                   <StatCard
                     label="TOTAL PAID"
                     value={formatCurrency(m.total_paid)}
@@ -2744,19 +2909,31 @@ const SavingsTracker = ({ user }) => {
                     subValue="Personal Contribution"
                   />
                   <StatCard
-                    label="TOTAL EXPECTED"
-                    value={isOnTrack ? "Fully Paid" : formatCurrency(m.currentDebt)}
-                    color={isOnTrack ? "#2563EB" : "#DC2626"}
+                    label="EXPECTED THIS SATURDAY"
+                    value={formatCurrency(m.expectedThisSaturday || 0)}
+                    color={(m.missedCarryForward || 0) > 0 ? "#DC2626" : (m.expectedThisSaturday === 0 ? "#16A34A" : "#2563EB")}
                     icon={BarChart3}
                     iconBg="#DBEAFE"
-                    subValue={isOnTrack ? "Up to date ✓" : `Current Debt (ETB ${weeklyRate}/wk)`}
+                    subValue={
+                      (m.missedCarryForward || 0) > 0
+                        ? `${formatCurrency(m.missedCarryForward)} missed + ${formatCurrency(m.currentSaturdayRemaining || 0)} current Sat`
+                        : (m.expectedThisSaturday === 0 ? `Settled for ${m.current_saturday_date || 'Sat'} ✓` : `Due Sat (${formatCurrency(m.weekly_rate || weeklyRate)}/wk)`)
+                    }
                   />
                   <StatCard
-                    label={m.isOverridden ? "STORED ADVANCE SAVINGS ✏️" : (isSuperAdmin ? "STORED ADVANCE SAVINGS ✏️" : "STORED ADVANCE SAVINGS")}
-                    value={formatCurrency(m.advanceBalance || 0)}
-                    color="#2563EB"
+                    label="MISSED / OWED"
+                    value={isOnTrack ? formatCurrency(0) : `−${formatCurrency(m.currentDebt)}`}
+                    color={isOnTrack ? "#475569" : "#DC2626"}
+                    icon={AlertCircle}
+                    iconBg={isOnTrack ? "#F1F5F9" : "#FEE2E2"}
+                    subValue={isOnTrack ? "0 missed Saturdays" : `${m.missed_weeks_count || (m.outstanding_records?.length || 1)} missed week(s) carried`}
+                  />
+                  <StatCard
+                    label={m.isOverridden || isSuperAdmin ? "ADDITIONAL / ADVANCE ✏️" : "ADDITIONAL / ADVANCE"}
+                    value={(m.advanceBalance || 0) > 0 ? `+${formatCurrency(m.advanceBalance)}` : formatCurrency(0)}
+                    color={(m.advanceBalance || 0) > 0 ? "#16A34A" : "#64748B"}
                     icon={Coins}
-                    iconBg="#F3E8FF"
+                    iconBg={(m.advanceBalance || 0) > 0 ? "#DCFCE7" : "#F3E8FF"}
                     subValue={
                       (m.advanceBalance || 0) > 0
                         ? `Covers ${m.advanceWeeks || Math.floor((m.advanceBalance || 0) / weeklyRate)} next Sat(s)${isSuperAdmin ? ' (Click to edit)' : ''}`
@@ -2822,6 +2999,17 @@ const SavingsTracker = ({ user }) => {
                     </div>
                   </div>
                 )}
+
+                {/* Weekly Contribution Tracking & Missed Management */}
+                <WeeklyTrackingPanel
+                  member={m}
+                  weeklyRate={m.weekly_rate || weeklyRate}
+                  formatCurrency={formatCurrency}
+                  formatSatDateLabel={formatSatDateLabel}
+                  isPaymentManager={isPaymentManager}
+                  onMarkPaid={handleMarkWeekPaid}
+                  onOpenMarkMissed={openWeeklyMissedModal}
+                />
 
                 {/* Contribution History Section matching screenshot */}
                 <div style={{ background: 'white', padding: '1.5rem', borderRadius: '24px', border: '1px solid #E2E8F0', boxShadow: '0 2px 8px rgba(0,0,0,0.02)' }}>
@@ -5511,24 +5699,48 @@ const SavingsTracker = ({ user }) => {
                 <p style={{ color: '#6B7280', fontSize: '0.9rem', margin: 0 }}>The following members have a negative balance:</p>
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
                   {debtMembers.map(m => (
-                    <div key={m.id} style={{ display: 'flex', justifyContent: 'space-between', padding: '1.25rem', background: '#FFF1F2', borderRadius: '16px', border: '1px solid #FECDD3', alignItems: 'center' }}>
-                      <div style={{ display: 'flex', gap: '1rem', alignItems: 'center' }}>
-                        <Avatar name={m.name} size="40px" />
-                        <div>
-                          <div style={{ fontWeight: 700, color: '#991B1B' }}>{m.name}</div>
-                          <div style={{ fontSize: '0.75rem', color: '#6B7280' }}>Saved: <span style={{ color: '#16A34A', fontWeight: 700 }}>{formatCurrency(m.total_paid)}</span></div>
+                    <div key={m.id} style={{ display: 'flex', flexDirection: 'column', gap: '0.6rem', padding: '1.1rem', background: '#FFF1F2', borderRadius: '16px', border: '1px solid #FECDD3' }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.75rem' }}>
+                        <div style={{ display: 'flex', gap: '0.85rem', alignItems: 'center', minWidth: 0 }}>
+                          <Avatar name={m.name} size="40px" />
+                          <div style={{ minWidth: 0 }}>
+                            <div style={{ fontWeight: 700, color: '#991B1B' }}>{m.name}</div>
+                            <div style={{ fontSize: '0.75rem', color: '#6B7280' }}>
+                              Saved: <span style={{ color: '#16A34A', fontWeight: 700 }}>{formatCurrency(m.total_paid)}</span> • Next Sat Expected: <span style={{ color: '#B91C1C', fontWeight: 800 }}>{formatCurrency(m.expectedThisSaturday || m.currentDebt)}</span>
+                            </div>
+                          </div>
+                        </div>
+                        <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', flexShrink: 0 }}>
+                          <div style={{ fontSize: '0.65rem', fontWeight: 700, color: '#6B7280', textTransform: 'uppercase' }}>Missed</div>
+                          <div style={{ fontWeight: 800, color: '#DC2626', fontSize: '1.05rem' }}>−{formatCurrency(m.currentDebt)}</div>
+                          <button
+                            onClick={() => { setSelectedMember(m); setActiveView('member-detail'); setShowDebtModal(false); }}
+                            style={{ background: 'none', border: 'none', color: '#2563EB', fontWeight: 700, fontSize: '0.75rem', cursor: 'pointer', padding: 0, marginTop: '0.2rem' }}
+                          >
+                            Go to profile →
+                          </button>
                         </div>
                       </div>
-                      <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end' }}>
-                        <div style={{ fontSize: '0.65rem', fontWeight: 700, color: '#6B7280', textTransform: 'uppercase' }}>Debt</div>
-                        <div style={{ fontWeight: 700, color: '#DC2626', fontSize: '1.1rem' }}>{formatCurrency(m.currentDebt)}</div>
-                        <button
-                          onClick={() => { setSelectedMember(m); setActiveView('member-detail'); setShowDebtModal(false); }}
-                          style={{ background: 'none', border: 'none', color: '#3B82F6', fontWeight: 700, fontSize: '0.75rem', cursor: 'pointer', padding: 0, marginTop: '0.25rem' }}
-                        >
-                          Go to profile →
-                        </button>
-                      </div>
+                      {(m.outstanding_records || []).length > 0 && (
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: '0.35rem', borderTop: '1px solid #FECDD3', paddingTop: '0.5rem' }}>
+                          {m.outstanding_records.map(rec => (
+                            <div key={rec.due_date} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem', background: 'white', borderRadius: '10px', padding: '0.45rem 0.65rem', border: '1px solid #FECACA' }}>
+                              <div style={{ fontSize: '0.75rem', fontWeight: 700, color: '#7F1D1D' }}>
+                                📅 Due: {formatSatDateLabel(rec.due_date)} — <span style={{ color: '#DC2626' }}>−{formatCurrency(rec.remaining_amount)}</span>
+                              </div>
+                              {isPaymentManager && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleMarkWeekPaid(m, rec)}
+                                  style={{ background: '#16A34A', color: 'white', border: 'none', borderRadius: '8px', padding: '0.28rem 0.6rem', fontSize: '0.7rem', fontWeight: 800, cursor: 'pointer' }}
+                                >
+                                  Mark Paid
+                                </button>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      )}
                     </div>
                   ))}
                 </div>
@@ -5640,6 +5852,77 @@ const SavingsTracker = ({ user }) => {
 
             <button onClick={() => setShowActiveInvestmentsModal(false)} style={{ width: '100%', padding: '1rem', borderRadius: '12px', background: '#8B5CF6', color: 'white', border: 'none', fontWeight: 700, cursor: 'pointer' }}>Close List</button>
           </div>
+        </Modal>
+      )}
+
+      {/* Manual Weekly Missed Modal */}
+      {weeklyMissedModal.isOpen && weeklyMissedModal.member && (
+        <Modal
+          title={`Mark Missed Saturday — ${weeklyMissedModal.member.name}`}
+          onClose={() => setWeeklyMissedModal({ isOpen: false, member: null, dueDate: '', amount: '', notes: '' })}
+        >
+          <form onSubmit={handleSubmitWeeklyMissed} style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+            <div style={{ background: '#FEF2F2', border: '1px solid #FECACA', borderRadius: '14px', padding: '0.85rem', fontSize: '0.82rem', color: '#991B1B', lineHeight: 1.45 }}>
+              Recording this Saturday as <strong>MISSED</strong> adds the unpaid balance to next Saturday&apos;s expected amount and highlights the member in red until paid.
+            </div>
+            <div>
+              <label style={{ display: 'block', fontSize: '0.78rem', fontWeight: 800, color: '#475569', textTransform: 'uppercase', marginBottom: '0.35rem' }}>
+                Saturday Due Date
+              </label>
+              <input
+                type="date"
+                required
+                value={weeklyMissedModal.dueDate}
+                onChange={(e) => setWeeklyMissedModal(prev => ({ ...prev, dueDate: getNearestSaturdayDateStr(e.target.value) }))}
+                style={{ width: '100%', padding: '0.8rem', borderRadius: '12px', border: '1.5px solid #CBD5E1', fontWeight: 700 }}
+              />
+              {weeklyMissedModal.dueDate && (
+                <div style={{ fontSize: '0.74rem', color: '#64748B', marginTop: '0.25rem' }}>
+                  Saturday selected: <strong>{formatSatDateLabel(weeklyMissedModal.dueDate)}</strong>
+                </div>
+              )}
+            </div>
+            <div>
+              <label style={{ display: 'block', fontSize: '0.78rem', fontWeight: 800, color: '#475569', textTransform: 'uppercase', marginBottom: '0.35rem' }}>
+                Expected Amount (ETB)
+              </label>
+              <input
+                type="number"
+                min="1"
+                required
+                value={weeklyMissedModal.amount}
+                onChange={(e) => setWeeklyMissedModal(prev => ({ ...prev, amount: e.target.value }))}
+                style={{ width: '100%', padding: '0.8rem', borderRadius: '12px', border: '1.5px solid #FCA5A5', fontWeight: 800 }}
+              />
+            </div>
+            <div>
+              <label style={{ display: 'block', fontSize: '0.78rem', fontWeight: 800, color: '#475569', textTransform: 'uppercase', marginBottom: '0.35rem' }}>
+                Notes (Optional)
+              </label>
+              <input
+                type="text"
+                placeholder="Reason or note for manual missed entry..."
+                value={weeklyMissedModal.notes}
+                onChange={(e) => setWeeklyMissedModal(prev => ({ ...prev, notes: e.target.value }))}
+                style={{ width: '100%', padding: '0.8rem', borderRadius: '12px', border: '1.5px solid #CBD5E1' }}
+              />
+            </div>
+            <div style={{ display: 'flex', gap: '0.75rem', marginTop: '0.25rem' }}>
+              <button
+                type="button"
+                onClick={() => setWeeklyMissedModal({ isOpen: false, member: null, dueDate: '', amount: '', notes: '' })}
+                style={{ flex: 1, padding: '0.85rem', borderRadius: '12px', border: '1px solid #CBD5E1', background: '#F8FAFC', fontWeight: 700, cursor: 'pointer' }}
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                style={{ flex: 1, padding: '0.85rem', borderRadius: '12px', border: 'none', background: '#DC2626', color: 'white', fontWeight: 800, cursor: 'pointer' }}
+              >
+                Confirm Missed
+              </button>
+            </div>
+          </form>
         </Modal>
       )}
 
@@ -5794,6 +6077,28 @@ const SavingsTracker = ({ user }) => {
                 </div>
               </div>
 
+              {cashMode === 'Cash Out' && (
+                <div style={{
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '0.35rem',
+                  border: '1.5px solid #FECACA',
+                  borderRadius: '16px',
+                  padding: '0.75rem 1rem',
+                  background: '#FFF1F2'
+                }}>
+                  <label style={{ fontSize: '0.72rem', fontWeight: 800, color: '#991B1B', textTransform: 'uppercase' }}>
+                    Saturday Contribution Due Date ({formatSatDateLabel(cashDueDate)})
+                  </label>
+                  <input
+                    type="date"
+                    value={cashDueDate}
+                    onChange={(e) => setCashDueDate(getNearestSaturdayDateStr(e.target.value))}
+                    style={{ border: 'none', background: 'transparent', outline: 'none', fontWeight: 700, fontSize: '0.9rem', color: '#0F172A', width: '100%' }}
+                  />
+                </div>
+              )}
+
               {/* Amount Input Field with Inset Label */}
               <div style={{
                 position: 'relative',
@@ -5862,21 +6167,26 @@ const SavingsTracker = ({ user }) => {
                 </div>
               )}
 
-              {/* Helper Banner for Consecutive Saturdays covered */}
-              {cashMode === 'Cash In' && parseFloat(cashAmount) >= weeklyRate && (() => {
-                const totalSats = Math.floor(parseFloat(cashAmount) / weeklyRate);
-                const remainingNextSats = Math.max(0, totalSats - 1);
+              {/* Helper Banner for Consecutive Saturdays / Carry-Forward Allocation */}
+              {cashMode === 'Cash In' && parseFloat(cashAmount) > 0 && (() => {
+                const selectedCashMember = processedMembers.find(pm => String(pm.id) === String(cashMemberId));
+                const outstandingDebt = selectedCashMember?.currentDebt || 0;
+                const amt = parseFloat(cashAmount) || 0;
+                const clearedDebt = Math.min(outstandingDebt, amt);
+                const afterDebt = Math.max(0, amt - clearedDebt);
+                const totalSats = Math.floor(afterDebt / weeklyRate);
+                const remainingNextSats = Math.max(0, totalSats - (selectedCashMember?.currentSaturdayRemaining > 0 ? 1 : 0));
                 const remainingAdvanceAmt = remainingNextSats * weeklyRate;
                 return (
                   <div style={{ background: '#F0F9FF', border: '1px solid #BAE6FD', padding: '0.75rem 1rem', borderRadius: '14px', color: '#0369A1', fontSize: '0.85rem', display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
                     <span style={{ fontSize: '1.2rem' }}>🗓️</span>
                     <div>
-                      <strong>Saturday Breakdown:</strong> {formatCurrency(cashAmount)} total —{' '}
-                      <strong style={{ color: '#0284C7' }}>{formatCurrency(weeklyRate)} for Today</strong>
-                      {remainingNextSats > 0 ? (
-                        <> + <strong style={{ color: '#16A34A' }}>remaining {formatCurrency(remainingAdvanceAmt)} saved in STORED ADVANCE SAVINGS</strong> ({remainingNextSats} future Sat{remainingNextSats > 1 ? 's' : ''})!</>
-                      ) : (
-                        <> (up to date for today)!</>
+                      <strong>Allocation Breakdown:</strong> {formatCurrency(amt)} total
+                      {clearedDebt > 0 && (
+                        <> — <strong style={{ color: '#DC2626' }}>first settles {formatCurrency(clearedDebt)} missed balance</strong></>
+                      )}
+                      {afterDebt > 0 && (
+                        <> — <strong style={{ color: '#16A34A' }}>+{formatCurrency(afterDebt)} applied toward Saturday / advance</strong>{remainingNextSats > 0 ? ` (${remainingNextSats} future Sat${remainingNextSats > 1 ? 's' : ''}, +${formatCurrency(remainingAdvanceAmt)} green)` : ''}</>
                       )}
                     </div>
                   </div>
@@ -6913,18 +7223,31 @@ const MemberListItem = ({ member, index, onClick, formatCurrency }) => {
         <Avatar name={member.name} index={index} />
         <div>
           <div style={{ fontWeight: 700 }}>{member.name}</div>
-          <div style={{ fontSize: '0.85rem', color: '#6B7280' }}>paid {formatCurrency(member.total_paid)}</div>
+          <div style={{ fontSize: '0.85rem', color: '#6B7280' }}>
+            paid {formatCurrency(member.total_paid)}
+            {(member.missedCarryForward || 0) > 0 && (
+              <span style={{ color: '#DC2626', fontWeight: 700 }}> • next Sat expects {formatCurrency(member.expectedThisSaturday)}</span>
+            )}
+          </div>
         </div>
       </div>
-      {hasAdvance ? (
-        <div style={{ fontWeight: 700, color: '#F59E0B' }}>
-          +{formatCurrency(member.advanceBalance)}
+      {isDebt ? (
+        <div style={{ textAlign: 'right' }}>
+          <div style={{ fontWeight: 800, color: '#DC2626' }}>
+            −{formatCurrency(member.currentDebt)}
+          </div>
+          <div style={{ fontSize: '0.7rem', fontWeight: 700, color: '#DC2626' }}>Missed</div>
         </div>
-      ) : isDebt ? (
-        <div style={{ fontWeight: 700, color: '#DC2626' }}>
-          -{formatCurrency(member.currentDebt)}
+      ) : hasAdvance ? (
+        <div style={{ textAlign: 'right' }}>
+          <div style={{ fontWeight: 800, color: '#16A34A' }}>
+            +{formatCurrency(member.advanceBalance)}
+          </div>
+          <div style={{ fontSize: '0.7rem', fontWeight: 700, color: '#16A34A' }}>Additional</div>
         </div>
-      ) : null}
+      ) : (
+        <div style={{ fontSize: '0.78rem', fontWeight: 600, color: '#64748B' }}>Normal</div>
+      )}
     </div>
   );
 };
@@ -6932,11 +7255,13 @@ const MemberListItem = ({ member, index, onClick, formatCurrency }) => {
 const MemberCard = ({ member, onClick, formatCurrency }) => {
   const isAdvance = (member.advanceBalance || 0) > 0;
   const advanceAmount = member.advanceBalance || 0;
-  const advanceWeeks = member.advanceWeeks || Math.floor(advanceAmount / 300);
-  const isDebt = member.currentDebt > 0;
+  const weeklyRate = member.weekly_rate || 200;
+  const advanceWeeks = member.advanceWeeks || Math.floor(advanceAmount / weeklyRate);
+  const isDebt = (member.currentDebt || 0) > 0;
+  const expectedSat = member.expectedThisSaturday ?? (isDebt ? (member.currentDebt + weeklyRate) : weeklyRate);
 
   return (
-    <div onClick={onClick} style={{ display: 'flex', flexWrap: 'wrap', gap: '1.5rem', alignItems: 'center', justifyContent: 'space-between', background: 'white', borderRadius: '24px', padding: '1.5rem', border: '1px solid #E5E7EB', cursor: 'pointer' }}>
+    <div onClick={onClick} style={{ display: 'flex', flexWrap: 'wrap', gap: '1.5rem', alignItems: 'center', justifyContent: 'space-between', background: 'white', borderRadius: '24px', padding: '1.5rem', border: `1px solid ${isDebt ? '#FECDD3' : (isAdvance ? '#BBF7D0' : '#E5E7EB')}`, cursor: 'pointer' }}>
       <div style={{ display: 'flex', gap: '1rem', alignItems: 'center', flex: '1 1 250px' }}>
         <Avatar name={member.name} size="56px" />
         <div>
@@ -6949,30 +7274,39 @@ const MemberCard = ({ member, onClick, formatCurrency }) => {
         </div>
       </div>
 
-      <div style={{ display: 'flex', gap: '1.5rem', flex: '2 1 300px', justifyContent: 'space-around', alignItems: 'center' }}>
+      <div style={{ display: 'flex', gap: '1.25rem', flex: '2 1 320px', justifyContent: 'space-around', alignItems: 'center', flexWrap: 'wrap' }}>
         <div style={{ textAlign: 'center' }}>
           <div style={{ fontSize: '0.65rem', textTransform: 'uppercase', color: '#6B7280', fontWeight: 700 }}>Total Paid</div>
           <div style={{ fontWeight: 700, color: '#16A34A', marginTop: '0.25rem' }}>{formatCurrency(member.total_paid)}</div>
         </div>
         <div style={{ textAlign: 'center' }}>
-          <div style={{ fontSize: '0.65rem', textTransform: 'uppercase', color: '#6B7280', fontWeight: 700 }}>Status / Debt</div>
-          <div style={{ fontWeight: 700, color: isDebt ? '#DC2626' : '#16A34A', marginTop: '0.25rem' }}>
-            {isDebt ? formatCurrency(member.currentDebt) : formatCurrency(0)}
+          <div style={{ fontSize: '0.65rem', textTransform: 'uppercase', color: '#6B7280', fontWeight: 700 }}>Balance / Missed</div>
+          <div style={{ fontWeight: 800, color: isDebt ? '#DC2626' : (isAdvance ? '#16A34A' : '#475569'), marginTop: '0.25rem' }}>
+            {isDebt ? `−${formatCurrency(member.currentDebt)}` : (isAdvance ? `+${formatCurrency(advanceAmount)}` : formatCurrency(0))}
           </div>
-          {!isDebt && <div style={{ fontSize: '0.65rem', color: '#16A34A', fontWeight: 600, marginTop: '0.15rem' }}>Up to date ✓</div>}
+          {!isDebt && !isAdvance && <div style={{ fontSize: '0.65rem', color: '#64748B', fontWeight: 600, marginTop: '0.15rem' }}>Normal ✓</div>}
         </div>
         <div style={{ textAlign: 'center' }}>
-          <div style={{ fontSize: '0.65rem', textTransform: 'uppercase', color: '#0284C7', fontWeight: 700 }}>Stored Advance Savings</div>
-          <div style={{ fontWeight: 800, color: isAdvance ? '#0284C7' : '#64748B', marginTop: '0.25rem' }}>
-            {formatCurrency(advanceAmount)}
+          <div style={{ fontSize: '0.65rem', textTransform: 'uppercase', color: '#2563EB', fontWeight: 700 }}>This Sat Expected</div>
+          <div style={{ fontWeight: 800, color: isDebt ? '#DC2626' : '#0F172A', marginTop: '0.25rem' }}>
+            {formatCurrency(expectedSat)}
+          </div>
+          <div style={{ fontSize: '0.65rem', color: isDebt ? '#DC2626' : '#64748B', fontWeight: 600, marginTop: '0.15rem' }}>
+            {isDebt ? `${formatCurrency(member.currentDebt)} missed carried` : (expectedSat === 0 ? 'Covered ✓' : `${formatCurrency(weeklyRate)}/wk`)}
+          </div>
+        </div>
+        <div style={{ textAlign: 'center' }}>
+          <div style={{ fontSize: '0.65rem', textTransform: 'uppercase', color: isAdvance ? '#15803D' : '#64748B', fontWeight: 700 }}>Additional / Advance</div>
+          <div style={{ fontWeight: 800, color: isAdvance ? '#16A34A' : '#64748B', marginTop: '0.25rem' }}>
+            {isAdvance ? `+${formatCurrency(advanceAmount)}` : formatCurrency(0)}
           </div>
           {isAdvance ? (
-            <div style={{ fontSize: '0.65rem', color: '#0284C7', fontWeight: 700, marginTop: '0.15rem' }}>
+            <div style={{ fontSize: '0.65rem', color: '#16A34A', fontWeight: 700, marginTop: '0.15rem' }}>
               Covers {advanceWeeks} next Sat{advanceWeeks !== 1 ? 's' : ''} 🗓️
             </div>
           ) : (
             <div style={{ fontSize: '0.65rem', color: '#94A3B8', fontWeight: 500, marginTop: '0.15rem' }}>
-              0 advance Saturdays
+              0 extra Saturdays
             </div>
           )}
         </div>
@@ -6980,10 +7314,206 @@ const MemberCard = ({ member, onClick, formatCurrency }) => {
 
       <div style={{ flex: '0 0 auto' }}>
         <Badge
-          label={isDebt ? 'In Debt' : isAdvance ? `Prepaid (${advanceWeeks} Wks)` : 'On Track'}
+          label={isDebt ? `Missed (−${formatCurrency(member.currentDebt)})` : isAdvance ? `Additional (+${formatCurrency(advanceAmount)})` : 'On Track'}
           type={isDebt ? 'danger' : isAdvance ? 'success' : 'info'}
         />
       </div>
+    </div>
+  );
+};
+
+const WeeklyTrackingPanel = ({ member, weeklyRate, formatCurrency, formatSatDateLabel, isPaymentManager, onMarkPaid, onOpenMarkMissed }) => {
+  const [showAllWeeks, setShowAllWeeks] = useState(false);
+  const outstanding = member.outstanding_records || [];
+  const allWeeks = [...(member.weekly_records || [])].sort((a, b) => (b.due_date || '').localeCompare(a.due_date || ''));
+  const pendingWeeks = allWeeks.filter(w => w.status === 'pending' || w.status === 'partial');
+
+  return (
+    <div style={{ background: 'white', padding: '1rem 1.15rem', borderRadius: '20px', border: '1px solid #E2E8F0', boxShadow: '0 2px 8px rgba(0,0,0,0.02)', display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
+          <Calendar size={16} color="#0F172A" />
+          <h3 style={{ margin: 0, fontSize: '0.8rem', color: '#0F172A', fontWeight: 800, textTransform: 'uppercase', letterSpacing: '0.4px' }}>
+            Weekly Tracking & Missed Contributions
+          </h3>
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', flexWrap: 'wrap' }}>
+          <span style={{ fontSize: '0.68rem', fontWeight: 700, padding: '0.2rem 0.55rem', borderRadius: '999px', background: '#EFF6FF', color: '#1D4ED8' }}>
+            Auto-Check: Sat 11:50 PM
+          </span>
+          {isPaymentManager && (
+            <button
+              type="button"
+              onClick={() => onOpenMarkMissed(member, member.current_saturday_date)}
+              style={{
+                background: '#FEF2F2',
+                border: '1px solid #FECACA',
+                color: '#DC2626',
+                borderRadius: '999px',
+                padding: '0.24rem 0.65rem',
+                fontSize: '0.7rem',
+                fontWeight: 800,
+                cursor: 'pointer'
+              }}
+            >
+              + Mark Saturday Missed
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Settled cycle baseline notice + Next Saturday carry-forward summary */}
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem', fontSize: '0.74rem', color: '#475569' }}>
+        {(member.baseline_paid || 0) > 0 && (
+          <div style={{ background: '#F8FAFC', border: '1px solid #E2E8F0', borderRadius: '10px', padding: '0.4rem 0.65rem' }}>
+            Settled Historical Baseline (Dec 20, 2025 – Dec 19, 2026): <strong style={{ color: '#15803D' }}>{formatCurrency(member.baseline_paid)}</strong>
+          </div>
+        )}
+        <div style={{ background: '#F8FAFC', border: '1px solid #E2E8F0', borderRadius: '10px', padding: '0.4rem 0.65rem' }}>
+          Tracking from <strong>{formatSatDateLabel(member.tracking_start_date || '2026-12-26')}</strong> • Weekly rate: <strong>{formatCurrency(weeklyRate)}</strong>
+        </div>
+      </div>
+
+      {/* Outstanding Missed Contributions Box */}
+      {outstanding.length > 0 ? (
+        <div style={{ background: '#FFF1F2', border: '1px solid #FECDD3', borderRadius: '14px', padding: '0.75rem', display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+          <div style={{ fontSize: '0.76rem', fontWeight: 800, color: '#991B1B', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.35rem' }}>
+            <span>⚠️ Outstanding / Missed Saturdays ({outstanding.length})</span>
+            <span>Carried Forward: −{formatCurrency(member.missedCarryForward)}</span>
+          </div>
+          {outstanding.map(rec => (
+            <div key={rec.due_date} style={{ background: 'white', borderRadius: '12px', padding: '0.6rem 0.75rem', border: '1px solid #FECACA', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+              <div style={{ minWidth: 0 }}>
+                <div style={{ fontSize: '0.8rem', fontWeight: 800, color: '#0F172A', display: 'flex', alignItems: 'center', gap: '0.4rem', flexWrap: 'wrap' }}>
+                  <span>{formatSatDateLabel(rec.due_date)}</span>
+                  <span style={{ fontSize: '0.64rem', fontWeight: 800, padding: '0.1rem 0.45rem', borderRadius: '999px', background: '#FEE2E2', color: '#DC2626' }}>
+                    MISSED {rec.manually_marked ? '(Manual)' : '(Auto)'}
+                  </span>
+                </div>
+                <div style={{ fontSize: '0.72rem', color: '#64748B', marginTop: '0.15rem' }}>
+                  Expected: <strong>{formatCurrency(rec.expected_amount)}</strong> • Paid: <strong>{formatCurrency(rec.paid_amount)}</strong> • Owed: <strong style={{ color: '#DC2626' }}>−{formatCurrency(rec.remaining_amount)}</strong>
+                </div>
+              </div>
+              {isPaymentManager && (
+                <button
+                  type="button"
+                  onClick={() => onMarkPaid(member, rec)}
+                  style={{
+                    background: '#16A34A',
+                    color: 'white',
+                    border: 'none',
+                    borderRadius: '10px',
+                    padding: '0.45rem 0.8rem',
+                    fontSize: '0.74rem',
+                    fontWeight: 800,
+                    cursor: 'pointer',
+                    whiteSpace: 'nowrap'
+                  }}
+                >
+                  Mark Paid (Late Payment)
+                </button>
+              )}
+            </div>
+          ))}
+        </div>
+      ) : (
+        <div style={{ background: (member.advanceBalance || 0) > 0 ? '#F0FDF4' : '#F8FAFC', border: `1px solid ${(member.advanceBalance || 0) > 0 ? '#BBF7D0' : '#E2E8F0'}`, borderRadius: '14px', padding: '0.65rem 0.8rem', fontSize: '0.78rem', color: (member.advanceBalance || 0) > 0 ? '#15803D' : '#475569', fontWeight: 600 }}>
+          {(member.advanceBalance || 0) > 0
+            ? `✓ No missed contributions! Additional contribution credit: +${formatCurrency(member.advanceBalance)} (covers ${member.advanceWeeks || 1} extra Saturday(s)).`
+            : '✓ No missed weekly contributions recorded.'}
+        </div>
+      )}
+
+      {/* Pending Current Saturday (Before 23:50 Saturday Check) */}
+      {pendingWeeks.length > 0 && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '0.4rem' }}>
+          {pendingWeeks.map(rec => (
+            <div key={rec.due_date} style={{ background: '#FFFBEB', border: '1px solid #FDE68A', borderRadius: '12px', padding: '0.6rem 0.75rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+              <div>
+                <div style={{ fontSize: '0.8rem', fontWeight: 800, color: '#92400E', display: 'flex', alignItems: 'center', gap: '0.4rem', flexWrap: 'wrap' }}>
+                  <span>{formatSatDateLabel(rec.due_date)}</span>
+                  <span style={{ fontSize: '0.64rem', fontWeight: 800, padding: '0.1rem 0.45rem', borderRadius: '999px', background: '#FEF3C7', color: '#B45309' }}>
+                    DUE TODAY (OPEN UNTIL 11:50 PM)
+                  </span>
+                </div>
+                <div style={{ fontSize: '0.72rem', color: '#78350F', marginTop: '0.12rem' }}>
+                  Remaining: <strong>{formatCurrency(rec.remaining_amount)}</strong> of {formatCurrency(rec.expected_amount)}
+                </div>
+              </div>
+              {isPaymentManager && (
+                <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    onClick={() => onMarkPaid(member, rec)}
+                    style={{ background: '#16A34A', color: 'white', border: 'none', borderRadius: '9px', padding: '0.38rem 0.7rem', fontSize: '0.72rem', fontWeight: 800, cursor: 'pointer' }}
+                  >
+                    Mark Paid
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onOpenMarkMissed(member, rec.due_date)}
+                    style={{ background: '#FEE2E2', color: '#DC2626', border: '1px solid #FECACA', borderRadius: '9px', padding: '0.38rem 0.7rem', fontSize: '0.72rem', fontWeight: 800, cursor: 'pointer' }}
+                  >
+                    Mark Missed
+                  </button>
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* Collapsible Full Weekly Ledger */}
+      {allWeeks.length > 0 && (
+        <div>
+          <button
+            type="button"
+            onClick={() => setShowAllWeeks(v => !v)}
+            style={{ background: 'none', border: 'none', color: '#2563EB', fontWeight: 700, fontSize: '0.76rem', cursor: 'pointer', padding: '0.15rem 0' }}
+          >
+            {showAllWeeks ? '▲ Hide tracked Saturdays' : `▼ Show all tracked Saturdays (${allWeeks.length})`}
+          </button>
+          {showAllWeeks && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.35rem', marginTop: '0.45rem', maxHeight: '260px', overflowY: 'auto' }}>
+              {allWeeks.slice(0, 24).map(rec => {
+                const isM = rec.status === 'missed';
+                const isP = rec.status === 'paid';
+                return (
+                  <div key={rec.due_date} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', padding: '0.45rem 0.65rem', borderRadius: '10px', border: '1px solid #F1F5F9', background: '#F8FAFC', fontSize: '0.74rem', flexWrap: 'wrap' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
+                      <span style={{ fontWeight: 700, color: '#0F172A' }}>{formatSatDateLabel(rec.due_date)}</span>
+                      <span style={{
+                        fontSize: '0.62rem',
+                        fontWeight: 800,
+                        padding: '0.1rem 0.45rem',
+                        borderRadius: '999px',
+                        background: isM ? '#FEE2E2' : (isP ? '#DCFCE7' : '#FEF3C7'),
+                        color: isM ? '#DC2626' : (isP ? '#15803D' : '#B45309')
+                      }}>
+                        {rec.status.toUpperCase()}
+                      </span>
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                      <span style={{ color: '#475569', fontWeight: 600 }}>
+                        {formatCurrency(rec.paid_amount)} / {formatCurrency(rec.expected_amount)}
+                      </span>
+                      {isPaymentManager && !isP && (
+                        <button
+                          type="button"
+                          onClick={() => onMarkPaid(member, rec)}
+                          style={{ background: '#16A34A', color: 'white', border: 'none', borderRadius: '7px', padding: '0.2rem 0.5rem', fontSize: '0.68rem', fontWeight: 700, cursor: 'pointer' }}
+                        >
+                          Mark Paid
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 };

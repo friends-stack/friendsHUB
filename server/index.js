@@ -13,6 +13,7 @@ const path = require('path');
 const fs = require('fs');
 const multer = require('multer');
 const cron = require('node-cron');
+const weeklyTracker = require('./weeklyTracker');
 
 const { Pool } = require('pg');
 const Database = require('better-sqlite3');
@@ -405,7 +406,7 @@ const db = {
 };
 
 // Run all startup init tasks inside an async IIFE (CommonJS does not support top-level await)
-(async () => {
+const dbReadyPromise = (async () => {
   if (pool) {
     let connected = false;
     for (let attempt = 1; attempt <= 5; attempt++) {
@@ -737,7 +738,10 @@ const db = {
   // Demote any other users who have super_admin role to admin (Ermias Gesgis is the ONLY Super Admin)
   await db.prepare("UPDATE users SET role = 'admin' WHERE role = 'super_admin' AND LOWER(email) != LOWER(?)").run(superAdminEmail);
 
+  await weeklyTracker.ensureWeeklyTrackingSchema(db, { isPostgres });
+
   console.log('✅ Database initialized successfully');
+  return true;
 })().catch(err => {
   console.error('❌ DB init failed:', err);
   process.exit(1);
@@ -1343,6 +1347,7 @@ app.delete('/api/admin/users/:id', checkAuth, checkPermission('canManageAdmins')
 
 // --- SAVINGS TRACKER API ---
 app.get('/api/savings/members', checkAuth, async (req, res) => {
+  await dbReadyPromise;
   // Auto-sync admins to savings_members
   try {
     const admins = await db.prepare("SELECT nickname, full_name, email FROM users WHERE role IN ('super_admin', 'admin') AND status != 'deleted'").all();
@@ -1359,6 +1364,23 @@ app.get('/api/savings/members', checkAuth, async (req, res) => {
     console.error("Failed to sync admins to savings_members", syncErr);
   }
 
+  // Catch up any closed Saturdays automatically (throttled at 15s for 2.5s dashboard polling)
+  try {
+    await weeklyTracker.reconcileAllMembers({
+      db,
+      isPostgres,
+      minIntervalMs: 15000,
+      createMissedTransactions: true,
+      bot,
+      botNotifier,
+      logAction,
+      io
+    });
+  } catch (recErr) {
+    console.warn('Weekly reconciliation warning:', recErr.message);
+  }
+
+  const trackingConfig = await weeklyTracker.getTrackingConfig(db);
   const members = await db.prepare('SELECT * FROM savings_members ORDER BY name ASC').all();
   const users = await db.prepare('SELECT nickname, full_name, email, role FROM users').all();
   const filteredMembers = [];
@@ -1379,22 +1401,132 @@ app.get('/api/savings/members', checkAuth, async (req, res) => {
       continue;
     }
 
-    const totals = await db.prepare(`
-      SELECT 
-        SUM(CASE WHEN type = 'payment' THEN amount ELSE 0 END) as total_paid,
-        SUM(CASE WHEN type IN ('missed', 'expected') THEN amount ELSE 0 END) as total_expected
-      FROM savings_transactions 
-      WHERE member_id = ?
-    `).get(m.id);
-    m.total_paid = totals?.total_paid ? parseFloat(totals.total_paid) : 0;
-    m.total_expected = totals?.total_expected ? parseFloat(totals.total_expected) : 0;
-    m.balance = m.total_paid - m.total_expected;
+    const summary = await weeklyTracker.reconcileMemberWeekly({
+      db,
+      member: m,
+      trackingConfig,
+      createMissedTransactions: false
+    });
+
+    m.total_paid = summary.total_paid;
+    m.baseline_paid = summary.baseline_paid;
+    m.tracked_paid = summary.tracked_paid;
+    m.weekly_rate = summary.weekly_rate;
+    m.tracking_start_date = summary.tracking_start_date;
+    m.missed_carry_forward = summary.missed_carry_forward;
+    m.missed_weeks_count = summary.missed_weeks_count;
+    m.current_debt = summary.current_debt;
+    m.total_missed = summary.missed_carry_forward;
+    m.surplus_amount = summary.surplus_amount;
+    m.net_diff = summary.net_diff;
+    m.current_saturday_date = summary.current_saturday_date;
+    m.current_saturday_status = summary.current_saturday_status;
+    m.current_saturday_remaining = summary.current_saturday_remaining;
+    m.expected_this_saturday = summary.expected_this_saturday;
+    m.outstanding_records = summary.outstanding_records;
+    m.weekly_records = summary.weekly_records;
+    m.total_expected = Math.max(0, summary.total_paid - summary.net_diff);
+    m.balance = summary.net_diff;
     m.custom_advance_balance = m.custom_advance_balance !== null && m.custom_advance_balance !== undefined ? parseFloat(m.custom_advance_balance) : null;
 
     // Add to filtered response
     filteredMembers.push(m);
   }
   res.json(filteredMembers);
+});
+
+app.get('/api/savings/weekly', checkAuth, async (req, res) => {
+  await dbReadyPromise;
+  try {
+    const results = await weeklyTracker.reconcileAllMembers({
+      db,
+      isPostgres,
+      force: true,
+      createMissedTransactions: true,
+      bot,
+      botNotifier,
+      logAction,
+      io
+    });
+    const cfg = await weeklyTracker.getTrackingConfig(db);
+    res.json({
+      tracking_start_date: cfg.startSat,
+      baseline_cutoff_date: cfg.baselineCutoffDate,
+      weekly_amount: cfg.weeklyAmount,
+      addis_now: weeklyTracker.getAddisDateParts(),
+      members: results.map(r => ({
+        ...r.member,
+        ...r.summary
+      }))
+    });
+  } catch (err) {
+    console.error('Error loading weekly tracking summary:', err);
+    res.status(500).json({ error: 'Failed to load weekly tracking data.' });
+  }
+});
+
+app.post('/api/savings/weekly/mark-missed', checkAuth, checkPaymentClerk, async (req, res) => {
+  await dbReadyPromise;
+  try {
+    const { member_id, due_date, amount, notes } = req.body;
+    if (!member_id) {
+      return res.status(400).json({ error: 'member_id is required' });
+    }
+    const clerk = await db.prepare('SELECT email, nickname FROM users WHERE id = ?').get(req.user.id);
+    const clerkEmail = clerk?.email || req.user.email || 'Admin';
+
+    const result = await weeklyTracker.markWeekMissed({
+      db,
+      isPostgres,
+      memberId: member_id,
+      dueDate: due_date,
+      amount,
+      notes,
+      clerkEmail,
+      bot,
+      botNotifier,
+      logAction: (_, action, details) => logAction(req.user.id, action, details),
+      io
+    });
+    res.json({ success: true, ...result });
+  } catch (err) {
+    console.error('Error marking week missed:', err);
+    res.status(err.status || 500).json({ error: err.message || 'Failed to mark week as missed.' });
+  }
+});
+
+app.post('/api/savings/weekly/mark-paid', checkAuth, checkPaymentClerk, async (req, res) => {
+  await dbReadyPromise;
+  try {
+    const { member_id, due_date, amount, notes, record_payment } = req.body;
+    if (!member_id) {
+      return res.status(400).json({ error: 'member_id is required' });
+    }
+    const clerk = await db.prepare('SELECT id, email, nickname FROM users WHERE id = ?').get(req.user.id);
+    const clerkEmail = clerk?.email || req.user.email || 'Admin';
+    const clerkDisplayName = clerk ? (clerk.nickname || clerk.email.split('@')[0]) : 'Admin';
+
+    const result = await weeklyTracker.markWeekPaid({
+      db,
+      isPostgres,
+      memberId: member_id,
+      dueDate: due_date,
+      amount,
+      notes,
+      recordPayment: record_payment !== false,
+      clerkUser: clerk || req.user,
+      clerkEmail,
+      clerkDisplayName,
+      bot,
+      botNotifier,
+      logAction: (_, action, details) => logAction(req.user.id, action, details),
+      io
+    });
+    res.json({ success: true, ...result });
+  } catch (err) {
+    console.error('Error marking week paid:', err);
+    res.status(err.status || 500).json({ error: err.message || 'Failed to mark week as paid.' });
+  }
 });
 
 app.put('/api/savings/members/:id/advance', checkAuth, checkSavingsManager, async (req, res) => {
@@ -1475,8 +1607,10 @@ app.delete('/api/savings/members/:id', checkAuth, checkSavingsManager, async (re
 });
 
 app.post('/api/savings/transactions', checkAuth, checkPaymentClerk, async (req, res) => {
-  const { member_id, amount, type, created_at, notes } = req.body;
-  const confirmed_by = await db.prepare('SELECT email FROM users WHERE id = ?').get(req.user.id).email;
+  await dbReadyPromise;
+  const { member_id, amount, type, created_at, notes, due_date } = req.body;
+  const clerkRow = await db.prepare('SELECT email, nickname FROM users WHERE id = ?').get(req.user.id);
+  const confirmed_by = clerkRow?.email || req.user.email || 'Admin';
 
   let query = 'INSERT INTO savings_transactions (member_id, amount, type, confirmed_by';
   let valuesQuery = 'VALUES (?, ?, ?, ?';
@@ -1494,12 +1628,44 @@ app.post('/api/savings/transactions', checkAuth, checkPaymentClerk, async (req, 
     params.push(created_at);
   }
 
+  const normalizedDueDate = due_date ? weeklyTracker.getNextOrSameSaturday(due_date) : null;
+  if (normalizedDueDate) {
+    query += ', due_date';
+    valuesQuery += ', ?';
+    params.push(normalizedDueDate);
+  }
+
   query += ') ' + valuesQuery + ')';
   const result = await db.prepare(query).run(...params);
 
-  const clerk = await db.prepare('SELECT nickname, email FROM users WHERE id = ?').get(req.user.id);
-  const clerkName = clerk ? (clerk.nickname || clerk.email.split('@')[0]) : 'Admin';
-  const member = await db.prepare('SELECT name FROM savings_members WHERE id = ?').get(member_id);
+  const member = await db.prepare('SELECT * FROM savings_members WHERE id = ?').get(member_id);
+  if (member) {
+    const trackingConfig = await weeklyTracker.getTrackingConfig(db);
+    if (type === 'missed' && normalizedDueDate) {
+      await db.prepare(`
+        INSERT INTO savings_weekly_records (member_id, due_date, expected_amount, paid_amount, status, manually_marked, missed_tx_id, missed_marked_at, notes, updated_by)
+        VALUES (?, ?, ?, 0, 'missed', 1, ?, CURRENT_TIMESTAMP, ?, ?)
+        ON CONFLICT(member_id, due_date) DO UPDATE SET
+          status = 'missed',
+          manually_marked = 1,
+          missed_tx_id = COALESCE(savings_weekly_records.missed_tx_id, excluded.missed_tx_id),
+          missed_marked_at = COALESCE(savings_weekly_records.missed_marked_at, CURRENT_TIMESTAMP),
+          notes = COALESCE(excluded.notes, savings_weekly_records.notes),
+          updated_by = excluded.updated_by,
+          updated_at = CURRENT_TIMESTAMP
+      `).run(member_id, normalizedDueDate, parseFloat(amount || trackingConfig.weeklyAmount), result.lastInsertRowid, notes || null, confirmed_by);
+    }
+    // Reconcile immediately so carry-forward, paid missed Saturdays, and advance surplus update atomically
+    await weeklyTracker.reconcileAllMembers({
+      db,
+      isPostgres,
+      force: true,
+      createMissedTransactions: true,
+      io
+    });
+  }
+
+  const clerkName = clerkRow ? (clerkRow.nickname || clerkRow.email.split('@')[0]) : 'Admin';
 
   const totalSaved = (await db.prepare("SELECT SUM(amount) as total FROM savings_transactions WHERE type = 'payment'").get()).total || 0;
   const completedCapital = (await db.prepare("SELECT SUM(allocated_amount) as total FROM savings_investments WHERE status = 'completed'").get()).total || 0;
@@ -1507,10 +1673,8 @@ app.post('/api/savings/transactions', checkAuth, checkPaymentClerk, async (req, 
   const currentTotalMoney = parseFloat(totalSaved || 0) + parseFloat(completedCapital || 0) + parseFloat(completedProfits || 0);
   const formattedTotal = new Intl.NumberFormat('en-ET', { style: 'currency', currency: 'ETB' }).format(currentTotalMoney);
 
-  // Calculate individual total missed amount for this member
-  const memberPaid = (await db.prepare("SELECT SUM(amount) as total FROM savings_transactions WHERE member_id = ? AND type = 'payment'").get(member_id)).total || 0;
-  const memberExpected = (await db.prepare("SELECT SUM(amount) as total FROM savings_transactions WHERE member_id = ? AND type IN ('missed', 'expected')").get(member_id)).total || 0;
-  const memberMissedDebt = Math.max(0, parseFloat(memberExpected || 0) - parseFloat(memberPaid || 0));
+  // Calculate individual total missed amount for this member via weekly tracker
+  const memberMissedDebt = await botNotifier.calculateMemberMissed(db, member_id);
   const formattedMemberMissed = new Intl.NumberFormat('en-ET', { style: 'currency', currency: 'ETB' }).format(memberMissedDebt);
 
   const memberNameStr = member ? member.name : 'Member';
@@ -1547,6 +1711,7 @@ app.post('/api/savings/transactions', checkAuth, checkPaymentClerk, async (req, 
 });
 
 app.delete('/api/savings/transactions/:id', checkAuth, checkPaymentClerk, async (req, res) => {
+  await dbReadyPromise;
   try {
     const tx = await db.prepare('SELECT * FROM savings_transactions WHERE id = ?').get(req.params.id);
     if (!tx) {
@@ -1557,7 +1722,33 @@ app.delete('/api/savings/transactions/:id', checkAuth, checkPaymentClerk, async 
     const clerk = await db.prepare('SELECT nickname, email FROM users WHERE id = ?').get(req.user.id);
     const clerkName = clerk ? (clerk.nickname || clerk.email.split('@')[0]) : 'Clerk/Admin';
 
+    const nowParts = weeklyTracker.getAddisDateParts();
+    if (tx.type === 'missed') {
+      const linkedRows = await db.prepare('SELECT id, due_date FROM savings_weekly_records WHERE missed_tx_id = ?').all(tx.id);
+      for (const lr of linkedRows) {
+        const nextStatus = weeklyTracker.isSaturdayClosed(lr.due_date, nowParts) ? 'waived' : 'pending';
+        await db.prepare(`
+          UPDATE savings_weekly_records
+          SET missed_tx_id = NULL,
+              manually_marked = 0,
+              status = ?,
+              updated_at = CURRENT_TIMESTAMP
+          WHERE id = ?
+        `).run(nextStatus, lr.id);
+      }
+    } else if (tx.type === 'payment') {
+      await db.prepare('UPDATE savings_weekly_records SET paid_tx_id = NULL, updated_at = CURRENT_TIMESTAMP WHERE paid_tx_id = ?').run(tx.id);
+    }
+
     await db.prepare('DELETE FROM savings_transactions WHERE id = ?').run(req.params.id);
+
+    await weeklyTracker.reconcileAllMembers({
+      db,
+      isPostgres,
+      force: true,
+      createMissedTransactions: true,
+      io
+    });
 
     const txType = tx.type === 'payment' ? 'Cash In (Payment)' : 'Cash Out (Missed)';
     const formattedAmount = new Intl.NumberFormat('en-ET', { style: 'currency', currency: 'ETB' }).format(tx.amount || 0);
@@ -1700,9 +1891,17 @@ app.post('/api/savings/reset-cycle', checkAuth, async (req, res) => {
       JSON.stringify(snapshot)
     );
 
-    // Reset active transactions and archive all investments (active and completed) for brand new account zero state
+    // Reset active transactions, weekly records, and archive all investments (active and completed) for brand new account zero state
     await db.prepare('DELETE FROM savings_transactions').run();
+    await db.prepare('DELETE FROM savings_weekly_records').run();
     await db.prepare("UPDATE savings_investments SET status = 'archived' WHERE status IN ('active', 'completed')").run();
+    await db.prepare('UPDATE savings_members SET custom_advance_balance = NULL').run();
+
+    const nowParts = weeklyTracker.getAddisDateParts();
+    const newStartSat = weeklyTracker.getNextOrSameSaturday(nowParts.dateStr);
+    await db.prepare("INSERT INTO system_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run('weekly_tracking_start_date', newStartSat);
+    await db.prepare("INSERT INTO system_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run('weekly_baseline_cutoff_date', '');
+    try { io.emit('savings_update'); } catch (e) { }
 
     logAction(req.user.id, 'SAVINGS_CYCLE_RESET', `Super Admin archived cycle "${cycleTitle}" (Total Wealth: ETB ${total_wealth}) and reset savings for a fresh cycle.`);
 
@@ -2025,9 +2224,7 @@ app.get('/api/notifications', checkAuth, async (req, res) => {
     try {
       const members = await db.prepare('SELECT id, name FROM savings_members').all();
       for (const m of members) {
-        const paid = (await db.prepare("SELECT SUM(amount) as t FROM savings_transactions WHERE member_id = ? AND type = 'payment'").get(m.id))?.t || 0;
-        const expected = (await db.prepare("SELECT SUM(amount) as t FROM savings_transactions WHERE member_id = ? AND type IN ('missed', 'expected')").get(m.id))?.t || 0;
-        const debt = Math.max(0, parseFloat(expected || 0) - parseFloat(paid || 0));
+        const debt = await botNotifier.calculateMemberMissed(db, m.id);
         if (debt > 0) {
           notifications.push({
             id: `missed_${m.id}`,
@@ -2770,26 +2967,84 @@ app.use((err, req, res, next) => {
 const PORT = process.env.PORT || 5000;
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`Server running on port ${PORT}`);
+  // Startup catch-up reconciliation so missed Saturdays are detected reliably even across restarts/sleeps
+  dbReadyPromise
+    .then(() => weeklyTracker.reconcileAllMembers({
+      db,
+      isPostgres,
+      force: true,
+      createMissedTransactions: true,
+      bot,
+      botNotifier,
+      logAction,
+      io
+    }))
+    .catch(err => console.error('Startup weekly reconciliation error:', err.message));
 });
 
-// Scheduled Tasks
+// Periodic safety sweep every 10 minutes while awake (handles missed Saturday 23:50 transitions reliably without anyone logged in)
+setInterval(() => {
+  dbReadyPromise
+    .then(() => weeklyTracker.reconcileAllMembers({
+      db,
+      isPostgres,
+      force: true,
+      createMissedTransactions: true,
+      bot,
+      botNotifier,
+      logAction,
+      io
+    }))
+    .catch(err => console.error('Periodic weekly reconciliation error:', err.message));
+}, 10 * 60 * 1000);
+
+// Scheduled Task 1: Saturday 09:00 AM Addis Ababa — Reminder ONLY (do NOT mark missed before Saturday ends)
 cron.schedule('0 9 * * 6', async () => {
   try {
-    const config = await db.prepare('SELECT weekly_amount FROM savings_config ORDER BY effective_date DESC LIMIT 1').get();
-    const amount = config ? config.weekly_amount : 300;
-    const members = await db.prepare('SELECT id FROM savings_members WHERE status = \'active\'').all();
-    for (const m of members) {
-      await db.prepare('INSERT INTO savings_transactions (member_id, amount, type, confirmed_by) VALUES (?, ?, ?, ?)').run(m.id, amount, 'expected', 'system');
-    }
+    await dbReadyPromise;
+    const results = await weeklyTracker.reconcileAllMembers({
+      db,
+      isPostgres,
+      force: true,
+      createMissedTransactions: true,
+      bot,
+      botNotifier,
+      logAction,
+      io
+    });
+    const config = await db.prepare('SELECT weekly_amount FROM savings_config ORDER BY effective_date DESC, id DESC LIMIT 1').get();
+    const amount = config ? config.weekly_amount : 200;
     if (bot) {
       botNotifier.sendToAllAdmins(
         bot, db,
-        `🔔 <b>Weekly Reminder:</b> Today is Saturday! Don't forget to save your weekly contribution of ETB ${amount}.`
+        `🔔 <b>Weekly Reminder:</b> Today is Saturday! Don't forget to record today's weekly contribution of ETB ${amount}. Payments stay open until 11:50 PM.`
       ).catch(console.error);
     }
-    console.log(`Cron: Added expected balance of ${amount} ETB for ${members.length} active members.`);
+    console.log(`Cron (09:00 Sat): Prepared pending weekly expectations (${amount} ETB) for ${results.length} active members.`);
   } catch (error) {
-    console.error('Error in cron job:', error);
+    console.error('Error in Saturday 09:00 cron job:', error);
+  }
+}, {
+  timezone: "Africa/Addis_Ababa"
+});
+
+// Scheduled Task 2: Saturday 11:50 PM (23:50) Addis Ababa — Automatic Missed Payment Detection & Carry-Forward
+cron.schedule('50 23 * * 6', async () => {
+  try {
+    await dbReadyPromise;
+    const results = await weeklyTracker.reconcileAllMembers({
+      db,
+      isPostgres,
+      force: true,
+      createMissedTransactions: true,
+      bot,
+      botNotifier,
+      logAction,
+      io
+    });
+    console.log(`Cron (23:50 Sat): Completed automatic missed-contribution check for ${results.length} active members.`);
+  } catch (error) {
+    console.error('Error in Saturday 23:50 missed-check cron job:', error);
   }
 }, {
   timezone: "Africa/Addis_Ababa"
