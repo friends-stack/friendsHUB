@@ -13,27 +13,23 @@ const escapeHtml = (str) => {
 const DASHBOARD_URL = 'https://friendshub-pewx.onrender.com/private';
 
 /**
- * Persistent Reply Keyboard for Club Members (and shared top rows for Admins).
- * No /commands required — every core action is a button press.
+ * Persistent Reply Keyboard Architecture (General Menu Only — NO specific actions or duplicates).
+ * Specific actions live inside inline sub-menus.
  */
 function getMemberPersistentKeyboard() {
   return Markup.keyboard([
-    ['💰 My Balance', '📊 My Status'],
-    ['📄 My Statement', '⬇ CSV'],
+    ['📊 My Account', '📈 My Progress'],
+    ['🧾 Report', '💰 Friends Savings'],
     ['❓ Help']
   ]).resize().persistent(true);
 }
 
-function getAdminPersistentKeyboard(isSuperAdmin = false) {
-  const buttons = [
-    ['💰 My Balance', '📊 My Status'],
-    ['📄 My Statement', '⬇ CSV'],
-    ['📅 This Month', '📆 This Year', '🗂️ Full History'],
-    ['📝 Post', '👥 View Messages', '💰 Check Savings'],
-    [...(isSuperAdmin ? ['⚙️ Requests', '🛡️ Manage Admins'] : []), '📊 Financial Summary'],
-    ['❓ Help']
-  ];
-  return Markup.keyboard(buttons).resize().persistent(true);
+function getAdminPersistentKeyboard() {
+  return Markup.keyboard([
+    ['📊 My Account', '📈 My Progress'],
+    ['🧾 Report', '💰 Friends Savings'],
+    ['⚙️ Admin Panel', '❓ Help']
+  ]).resize().persistent(true);
 }
 
 /**
@@ -168,13 +164,13 @@ async function tryRedeemBindCode({ db, ctx, text, logAction = null }) {
   }
 
   const isAdmin = ['super_admin', 'admin'].includes(botRole);
-  const keyboard = isAdmin ? getAdminPersistentKeyboard(botRole === 'super_admin') : getMemberPersistentKeyboard();
+  const keyboard = isAdmin ? getAdminPersistentKeyboard() : getMemberPersistentKeyboard();
 
   await ctx.reply(
     `✅ <b>Telegram Account Bound Successfully!</b>\n\n` +
     `👤 <b>Member:</b> ${escapeHtml(member?.name || user.full_name || user.nickname || user.email)}\n` +
     `🆔 <b>Telegram ID:</b> <code>${tgId}</code>\n\n` +
-    `Use the menu buttons below anytime to view your balance, status, or download PDF &amp; CSV statements.`,
+    `Use your 5 menu buttons below (<b>📊 My Account</b>, <b>📈 My Progress</b>, <b>🧾 Report</b>, <b>💰 Friends Savings</b>, <b>❓ Help</b>) anytime.`,
     { parse_mode: 'HTML', ...keyboard }
   );
 
@@ -218,9 +214,9 @@ async function computeMemberLifetimePaid(db, member, activePaid) {
 }
 
 /**
- * 💰 My Balance (DM-only, self-scoped)
+ * 📊 My Account (Merged Balance + Weekly Status into one private message, DM-only & self-scoped)
  */
-async function handleMyBalance(ctx, { db, bound, keyboard }) {
+async function handleMyAccount(ctx, { db, bound, keyboard }) {
   if (!(await enforceDmPrivacy(ctx))) return;
   if (!bound?.member) return promptBindFirst(ctx);
 
@@ -247,40 +243,11 @@ async function handleMyBalance(ctx, { db, bound, keyboard }) {
   const memberAge = statementGenerator.calculateAgeBreakdown(earliestDate || statementGenerator.CLUB_DEFAULT_START_DATE);
   const { activePaid, archivedPaid, lifetimePaid } = await computeMemberLifetimePaid(db, bound.member, summary.total_paid);
 
-  const text =
-    `💰 <b>MY BALANCE — ${escapeHtml(bound.member.name)}</b>\n\n` +
-    `🟢 <b>Lifetime Paid:</b> ${statementGenerator.formatEtb(lifetimePaid)}\n` +
-    (archivedPaid > 0
-      ? `   • Current Cycle: ${statementGenerator.formatEtb(activePaid)}\n   • Archived Cycles: ${statementGenerator.formatEtb(archivedPaid)}\n`
-      : '') +
-    `💚 <b>Advance Balance:</b> ${summary.surplus_amount > 0 ? '+' : ''}${statementGenerator.formatEtb(summary.surplus_amount)}\n` +
-    `🔴 <b>Outstanding / Missed:</b> ${summary.missed_carry_forward > 0 ? '-' : ''}${statementGenerator.formatEtb(summary.missed_carry_forward)}\n` +
-    `📅 <b>Member Since:</b> ${escapeHtml(earliestDate || 'Active')} (<i>${escapeHtml(memberAge.text)}</i>)\n` +
-    `📆 <b>Weekly Contribution Rate:</b> ${statementGenerator.formatEtb(summary.weekly_rate)}/wk`;
-
-  return ctx.reply(text, { parse_mode: 'HTML', ...keyboard });
-}
-
-/**
- * 📊 My Status (DM-only, self-scoped; archived cycle fallback shows last active week)
- */
-async function handleMyStatus(ctx, { db, bound, keyboard }) {
-  if (!(await enforceDmPrivacy(ctx))) return;
-  if (!bound?.member) return promptBindFirst(ctx);
-
-  const nowParts = weeklyTracker.getAddisDateParts();
-  const trackingConfig = await weeklyTracker.getTrackingConfig(db);
-  const summary = await weeklyTracker.reconcileMemberWeekly({
-    db,
-    member: bound.member,
-    trackingConfig,
-    createMissedTransactions: false
-  });
-
-  // Check if current cycle is completely empty right after an archive reset -> show last active week from latest archived cycle
+  // Check if active pool is empty right after an archive reset -> surface archived cycle last week cleanly
   const txCountRow = await db.prepare('SELECT COUNT(*) as cnt FROM savings_transactions').get();
   const hasActiveCycleData = Number(txCountRow?.cnt || 0) > 0 || (summary.weekly_records || []).length > 0;
 
+  let weekSection = '';
   if (!hasActiveCycleData) {
     const lastCycle = await db.prepare('SELECT * FROM savings_cycles ORDER BY created_at DESC LIMIT 1').get();
     if (lastCycle?.snapshot_data) {
@@ -299,46 +266,156 @@ async function handleMyStatus(ctx, { db, bound, keyboard }) {
       const lastStatus = lastMissed > 0 ? 'MISSED' : 'PAID';
       const lastDate = lastTx ? (lastTx.due_date || weeklyTracker.toDateStr(lastTx.created_at)) : weeklyTracker.toDateStr(lastCycle.created_at);
 
-      return ctx.reply(
-        `📊 <b>MY STATUS — ${escapeHtml(bound.member.name)}</b>\n` +
-        `🗄️ <i>[ARCHIVED CYCLE — LAST ACTIVE WEEK]</i>\n\n` +
-        `📁 <b>Cycle:</b> ${escapeHtml(lastCycle.cycle_name)}\n` +
-        `📅 <b>Last Active Date:</b> ${escapeHtml(lastDate || '-')}\n` +
-        `💵 <b>Last Cycle Paid:</b> ${statementGenerator.formatEtb(lastPaid)}\n` +
-        `📌 <b>Status:</b> <b>${lastStatus}</b> (Read-Only Archive)\n` +
-        `🔴 <b>Outstanding:</b> ${statementGenerator.formatEtb(lastMissed)}`,
-        { parse_mode: 'HTML', ...keyboard }
-      );
+      weekSection =
+        `🗄️ <b>Cycle Status:</b> Archived (${escapeHtml(lastCycle.cycle_name)})\n` +
+        `📅 <b>Last Active Week Date:</b> ${escapeHtml(lastDate || '-')}\n` +
+        `📌 <b>Last Cycle Status:</b> <b>${lastStatus}</b> (Read-Only Archive)\n` +
+        `🔴 <b>Outstanding:</b> ${statementGenerator.formatEtb(lastMissed)}`;
     }
   }
 
-  let statusLabel = 'PAID';
-  if (summary.current_saturday_status === 'missed' || summary.missed_carry_forward > 0) {
-    statusLabel = summary.current_saturday_paid > 0 ? 'PARTIAL' : 'MISSED';
-  } else if (summary.current_saturday_status === 'partial') {
-    statusLabel = 'PARTIAL';
-  } else if (summary.current_saturday_status === 'pending' || summary.current_saturday_status === 'upcoming') {
-    statusLabel = summary.current_saturday_remaining === 0 ? 'PAID' : 'PENDING (Due Sat 11:50 PM EAT)';
+  if (!weekSection) {
+    let statusLabel = 'PAID';
+    if (summary.current_saturday_status === 'missed' || summary.missed_carry_forward > 0) {
+      statusLabel = summary.current_saturday_paid > 0 ? 'PARTIAL' : 'MISSED';
+    } else if (summary.current_saturday_status === 'partial') {
+      statusLabel = 'PARTIAL';
+    } else if (summary.current_saturday_status === 'pending' || summary.current_saturday_status === 'upcoming') {
+      statusLabel = summary.current_saturday_remaining === 0 ? 'PAID' : 'PENDING (Open till Sat 11:50 PM EAT)';
+    }
+
+    const missedLines = (summary.outstanding_records || []).length > 0
+      ? summary.outstanding_records
+          .map(r => `   • Sat ${r.due_date} (Wk #${r.week_no || '-'}): −${statementGenerator.formatEtb(r.remaining_amount)}`)
+          .join('\n')
+      : '   • None (up to date)';
+
+    weekSection =
+      `📆 <b>This Week (Week #${summary.current_saturday_week_no} · Sat ${summary.current_saturday_date}):</b>\n` +
+      `   • Expected vs Paid: <b>${statementGenerator.formatEtb(summary.expected_this_saturday)}</b> expected · <b>${statementGenerator.formatEtb(summary.current_saturday_paid)}</b> paid\n` +
+      `   • Status: <b>${statusLabel}</b>\n` +
+      `🔴 <b>Carried Missed Dates (${summary.missed_weeks_count}):</b>\n${missedLines}\n` +
+      `⏰ <b>Next Cutoff:</b> Sat ${summary.current_saturday_date} at <b>11:50 PM EAT</b>`;
   }
 
-  const missedLines = (summary.outstanding_records || []).length > 0
-    ? summary.outstanding_records
-        .map(r => `   • Sat ${r.due_date} (Week #${r.week_no || '-'}): −${statementGenerator.formatEtb(r.remaining_amount)}`)
-        .join('\n')
-    : '   • None (up to date)';
-
   const text =
-    `📊 <b>MY WEEKLY STATUS — ${escapeHtml(bound.member.name)}</b>\n\n` +
-    `📆 <b>Week #${summary.current_saturday_week_no}</b> (Sat ${summary.current_saturday_date})\n` +
-    `💵 <b>This Week Paid / Expected:</b> ${statementGenerator.formatEtb(summary.current_saturday_paid)} / ${statementGenerator.formatEtb(summary.current_saturday_expected)}\n` +
-    `💰 <b>Total Expected (Incl. Carried):</b> ${statementGenerator.formatEtb(summary.expected_this_saturday)}\n` +
-    `📌 <b>Status:</b> <b>${statusLabel}</b>\n\n` +
-    `🔴 <b>Carried Missed Dates (${summary.missed_weeks_count}):</b>\n${missedLines}\n\n` +
+    `📊 <b>MY ACCOUNT — ${escapeHtml(bound.member.name)}</b>\n\n` +
+    `🟢 <b>Lifetime Paid:</b> ${statementGenerator.formatEtb(lifetimePaid)}\n` +
+    (archivedPaid > 0
+      ? `   • Current Cycle: ${statementGenerator.formatEtb(activePaid)} | Archived: ${statementGenerator.formatEtb(archivedPaid)}\n`
+      : '') +
     `💚 <b>Advance Balance:</b> ${summary.surplus_amount > 0 ? '+' : ''}${statementGenerator.formatEtb(summary.surplus_amount)}\n` +
-    `⏰ <b>Next Cutoff Time:</b> Sat ${summary.current_saturday_date} at <b>11:50 PM EAT</b>`;
+    `🔴 <b>Missed / Outstanding:</b> ${summary.missed_carry_forward > 0 ? '-' : ''}${statementGenerator.formatEtb(summary.missed_carry_forward)}\n` +
+    `📅 <b>Member Since:</b> ${escapeHtml(earliestDate || 'Active')} (<i>${escapeHtml(memberAge.text)}</i>)\n\n` +
+    weekSection;
 
   return ctx.reply(text, { parse_mode: 'HTML', ...keyboard });
 }
+
+/**
+ * 📈 My Progress: Opens inline range buttons [📅 This Month] [📅 This Year] [🗂️ Full History]
+ */
+async function handleMyProgressMenu(ctx, { db, bound, profile, keyboard }) {
+  if (!(await enforceDmPrivacy(ctx))) return;
+  if (!bound?.member) return promptBindFirst(ctx);
+
+  const selfId = bound.member.id;
+  const rows = [
+    [
+      Markup.button.callback('📅 This Month', `prog_month_${selfId}`),
+      Markup.button.callback('📅 This Year', `prog_year_${selfId}`),
+      Markup.button.callback('🗂️ Full History', `prog_full_${selfId}`)
+    ]
+  ];
+
+  try {
+    const cycles = await db.prepare('SELECT id, cycle_name FROM savings_cycles ORDER BY created_at DESC LIMIT 2').all();
+    for (const c of cycles) {
+      const label = (c.cycle_name || `Cycle ${c.id}`).slice(0, 26);
+      rows.push([Markup.button.callback(`🗄️ Archived: ${label}`, `prog_cycle_${selfId}_${c.id}`)]);
+    }
+  } catch (e) { }
+
+  if (profile?.isAdmin) {
+    rows.push([Markup.button.callback('👥 All Members / Admin Scope', 'stmt_admin_members')]);
+  }
+
+  return ctx.reply(
+    `📈 <b>MY PROGRESS — PDF REPORTS</b>\n\n` +
+    `Select a timeframe below to receive your PDF progress statement directly in this chat:`,
+    { parse_mode: 'HTML', ...Markup.inlineKeyboard(rows) }
+  );
+}
+
+/**
+ * 🧾 Report (Documents): Opens inline format buttons [📄 PDF Statement] [📊 CSV Export]
+ */
+async function handleReportMenu(ctx, { db, bound, profile }) {
+  if (!(await enforceDmPrivacy(ctx))) return;
+  if (!bound?.member) return promptBindFirst(ctx);
+
+  const selfId = bound.member.id;
+  const rows = [
+    [
+      Markup.button.callback('📄 PDF Statement', `stmt_pdf_month_${selfId}`),
+      Markup.button.callback('📊 CSV Export', `stmt_csv_month_${selfId}`)
+    ]
+  ];
+
+  try {
+    const cycles = await db.prepare('SELECT id, cycle_name FROM savings_cycles ORDER BY created_at DESC LIMIT 2').all();
+    for (const c of cycles) {
+      const label = (c.cycle_name || `Cycle ${c.id}`).slice(0, 20);
+      rows.push([
+        Markup.button.callback(`🗄️ ${label} (PDF)`, `stmt_pdf_cycle_${selfId}_${c.id}`),
+        Markup.button.callback(`🗄️ ${label} (CSV)`, `stmt_csv_cycle_${selfId}_${c.id}`)
+      ]);
+    }
+  } catch (e) { }
+
+  if (profile?.isAdmin) {
+    rows.push([Markup.button.callback('👥 Select Member / Group (Admin)', 'stmt_admin_members')]);
+  }
+
+  return ctx.reply(
+    `🧾 <b>FINANCIAL DOCUMENTS &amp; REPORTS</b>\n\n` +
+    `Choose the document format to download as a Telegram file attachment (current month by default, or select an archived cycle):`,
+    { parse_mode: 'HTML', ...Markup.inlineKeyboard(rows) }
+  );
+}
+
+/**
+ * 💰 Friends Savings: Aggregate Club Pool Overview ONLY (NO individual member data!)
+ */
+async function handleFriendsSavings(ctx, { db, bound, profile, keyboard }) {
+  if (!(await enforceDmPrivacy(ctx))) return;
+  if (!profile?.canView && !bound?.member) {
+    return promptBindFirst(ctx);
+  }
+
+  const data = await statementGenerator.buildStatementData(db, {
+    memberId: null,
+    rangeType: 'full'
+  });
+  const activeMembers = await weeklyTracker.getActiveSavingsMembers(db);
+  const memberCount = activeMembers.length || data.memberBreakdown.length;
+
+  const text =
+    `💰 <b>F.R.I.E.N.D.S CLUB SAVINGS OVERVIEW</b>\n\n` +
+    `📅 <b>Club Started:</b> ${escapeHtml(data.clubStartDate)} (<i>${escapeHtml(data.clubAge.text)}</i>)\n` +
+    `👥 <b>Active Members:</b> ${memberCount}\n` +
+    `🟢 <b>Total Pool Collected:</b> ${statementGenerator.formatEtb(data.summary.club_total_collected)}\n` +
+    `🟡 <b>Available Capital:</b> ${statementGenerator.formatEtb(data.summary.available_capital)}\n` +
+    `🔵 <b>Invested / Money at Work:</b> ${statementGenerator.formatEtb(data.summary.invested_total)} (${statementGenerator.formatEtb(data.summary.money_at_work)} active)\n` +
+    `📈 <b>Realized Profit:</b> ${statementGenerator.formatEtb(data.summary.realized_profit)}\n\n` +
+    `<i>Group-level metrics only. Personal balances remain private in My Account.</i>`;
+
+  return ctx.reply(text, { parse_mode: 'HTML', ...keyboard });
+}
+
+// Keep legacy aliases exported cleanly for backwards compatibility in tests/internal calls
+const handleMyBalance = handleMyAccount;
+const handleMyStatus = handleMyAccount;
 
 /**
  * Build interactive statement range submenu (DM-only).
@@ -453,23 +530,23 @@ async function handleSendStatement(ctx, {
 }
 
 /**
- * ❓ Help (DM-only, lists buttons + link to dashboard)
+ * ❓ Help (DM-only, short guide to the 5 member buttons + Admin Panel if admin)
  */
-async function handleMemberHelp(ctx, { isAdmin = false, isSuperAdmin = false, keyboard }) {
+async function handleMemberHelp(ctx, { isAdmin = false, keyboard }) {
   if (!(await enforceDmPrivacy(ctx))) return;
   const text =
-    `❓ <b>F.R.I.E.N.D.S BOT HELP &amp; MENU</b>\n\n` +
-    `Everything works directly from your persistent menu buttons (no /commands needed):\n\n` +
-    `• <b>💰 My Balance</b> — Lifetime paid, advance balance, outstanding debt &amp; member age\n` +
-    `• <b>📊 My Status</b> — This week's paid/expected, status, carried missed dates &amp; Saturday 11:50 PM cutoff\n` +
-    `• <b>📄 My Statement</b> — Downloads your PDF financial statement + range selector\n` +
-    `• <b>⬇ CSV</b> — Downloads your Excel-ready CSV ledger\n` +
-    `• <b>❓ Help</b> — Shows this guide &amp; dashboard link\n` +
+    `❓ <b>F.R.I.E.N.D.S BOT GUIDE</b>\n\n` +
+    `Use the 5 menu buttons below (no commands needed):\n\n` +
+    `• <b>📊 My Account</b> — Your lifetime paid, advance balance, this week's expected vs paid status, carried missed dates &amp; next Saturday 11:50 PM EAT cutoff\n` +
+    `• <b>📈 My Progress</b> — Opens inline PDF ranges (This Month, This Year, Full History)\n` +
+    `• <b>🧾 Report</b> — Opens inline export options (PDF Statement &amp; CSV Export)\n` +
+    `• <b>💰 Friends Savings</b> — Group pool totals, investments, profit &amp; club age\n` +
+    `• <b>❓ Help</b> — Shows this guide and dashboard link` +
     (isAdmin
-      ? `\n🛡️ <b>Admin Tools:</b> Statements for any member/cycle, <b>📝 Post</b>, <b>👥 View Messages</b>, <b>💰 Check Savings</b>, <b>📊 Financial Summary</b>` +
-        (isSuperAdmin ? `, <b>⚙️ Requests</b>, <b>🛡️ Manage Admins</b>` : '')
+      ? `\n\n🛡️ <b>⚙️ Admin Panel:</b> Inline hub for Post, Messages, Requests, Admins, Financial Summary &amp; Member Reports`
       : '') +
-    `\n\n🌐 <b>Web Dashboard:</b> <a href="${DASHBOARD_URL}">${DASHBOARD_URL}</a>`;
+    `\n\n🔒 <i>Private DM-only. To link/re-link your account, generate a one-time code on your Profile Page and paste it here.</i>\n` +
+    `🌐 <b>Dashboard:</b> <a href="${DASHBOARD_URL}">${DASHBOARD_URL}</a>`;
 
   return ctx.reply(text, {
     parse_mode: 'HTML',
@@ -486,6 +563,10 @@ module.exports = {
   enforceDmPrivacy,
   promptBindFirst,
   tryRedeemBindCode,
+  handleMyAccount,
+  handleMyProgressMenu,
+  handleReportMenu,
+  handleFriendsSavings,
   handleMyBalance,
   handleMyStatus,
   buildStatementSubmenu,

@@ -54,7 +54,7 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
     return FRIENDSHIP_QUOTES[Math.floor(Math.random() * FRIENDSHIP_QUOTES.length)];
   };
 
-  // Keyboard generators (persistent menu-driven UI)
+  // Keyboard generators (general persistent menu-driven UI)
   const getAdminKeyboard = (isSuperAdmin = false) => {
     return memberFeatures.getAdminPersistentKeyboard(isSuperAdmin);
   };
@@ -2479,7 +2479,7 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
   });
 
   // ==========================================
-  // MENU-DRIVEN MEMBER SELF-SERVICE & PDF/CSV STATEMENTS
+  // MENU-DRIVEN MEMBER SELF-SERVICE, REPORTS & ADMIN PANEL
   // ==========================================
   const resolveBoundForCtx = async (ctx) => {
     const profile = await getTelegramProfile(ctx);
@@ -2489,58 +2489,121 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
     return { profile, bound, keyboard };
   };
 
-  bot.hears(['💰 My Balance', 'My Balance'], async (ctx) => {
+  // 1. 📊 My Account (merges Balance + Status)
+  bot.hears(['📊 My Account', 'My Account'], async (ctx) => {
     const { bound, keyboard } = await resolveBoundForCtx(ctx);
-    await memberFeatures.handleMyBalance(ctx, { db, bound, keyboard });
+    await memberFeatures.handleMyAccount(ctx, { db, bound, keyboard });
   });
 
-  bot.hears(['📊 My Status', 'My Status'], async (ctx) => {
-    const { bound, keyboard } = await resolveBoundForCtx(ctx);
-    await memberFeatures.handleMyStatus(ctx, { db, bound, keyboard });
-  });
-
-  bot.hears(['📄 My Statement', 'My Statement'], async (ctx) => {
+  // 2. 📈 My Progress (inline range selector -> PDF)
+  bot.hears(['📈 My Progress', 'My Progress'], async (ctx) => {
     const { profile, bound, keyboard } = await resolveBoundForCtx(ctx);
+    await memberFeatures.handleMyProgressMenu(ctx, { db, bound, profile, keyboard });
+  });
+
+  // 3. 🧾 Report (inline PDF Statement + CSV Export selector; also accepts 🧾 Documents alias)
+  bot.hears(['🧾 Report', 'Report', '🧾 Documents', 'Documents'], async (ctx) => {
+    const { profile, bound } = await resolveBoundForCtx(ctx);
+    await memberFeatures.handleReportMenu(ctx, { db, bound, profile });
+  });
+
+  // 4. 💰 Friends Savings (club-wide aggregate totals only — no individual data)
+  bot.hears(['💰 Friends Savings', 'Friends Savings', '💰 friend Savings', 'friend Savings'], async (ctx) => {
+    const { profile, bound, keyboard } = await resolveBoundForCtx(ctx);
+    await memberFeatures.handleFriendsSavings(ctx, { db, bound, profile, keyboard });
+  });
+
+  // 5. ⚙️ Admin Panel (admin-only inline hub — never exposed on member keyboard)
+  const handleAdminPanel = async (ctx) => {
+    const profile = await getTelegramProfile(ctx);
+    if (!profile?.isAdmin) {
+      if (ctx.callbackQuery) {
+        return ctx.answerCbQuery('⛔ Access Denied: Admins only.', { show_alert: true });
+      }
+      return ctx.reply('⛔ Access Denied: Only Admins and Super Admin can open the Admin Panel.', getMainKeyboard(profile));
+    }
+
+    const rows = [
+      [
+        Markup.button.callback('📝 Post', 'admin_panel_post'),
+        Markup.button.callback('👥 Messages', 'admin_panel_messages')
+      ]
+    ];
+    if (profile.isSuperAdmin) {
+      rows.push([
+        Markup.button.callback('📋 Requests', 'req_menu_home'),
+        Markup.button.callback('🛡️ Admins', 'admin_mgr_dashboard')
+      ]);
+    }
+    rows.push([
+      Markup.button.callback('📊 Financial Summary', 'admin_panel_finance')
+    ]);
+    rows.push([
+      Markup.button.callback('🧾 Member / Group Reports (Admin)', 'stmt_admin_members')
+    ]);
+
+    const roleLabel = profile.isSuperAdmin ? 'SUPER ADMIN' : 'ADMIN';
+    const text =
+      `⚙️ <b>F.R.I.E.N.D.S ADMIN PANEL</b> (<i>${roleLabel}</i>)\n\n` +
+      `Select an administrative action below:`;
+
+    return respondWithCard(ctx, text, Markup.inlineKeyboard(rows));
+  };
+
+  bot.hears(['⚙️ Admin Panel', 'Admin Panel'], handleAdminPanel);
+
+  bot.action('admin_panel_post', async (ctx) => {
+    const profile = await getTelegramProfile(ctx);
+    if (!profile?.canPost) {
+      return ctx.answerCbQuery('⛔ Access Denied: Admins only.', { show_alert: true });
+    }
+    return handlePostMenu(ctx);
+  });
+
+  bot.action('admin_panel_messages', async (ctx) => {
+    const profile = await getTelegramProfile(ctx);
+    if (!profile?.isAdmin) {
+      return ctx.answerCbQuery('⛔ Access Denied: Admins only.', { show_alert: true });
+    }
+    return handleViewMessages(ctx);
+  });
+
+  bot.action('admin_panel_finance', async (ctx) => {
+    const profile = await getTelegramProfile(ctx);
+    if (!profile?.isAdmin) {
+      return ctx.answerCbQuery('⛔ Access Denied: Admins only.', { show_alert: true });
+    }
+    await ctx.answerCbQuery().catch(() => { });
+    return handleFinancialSummary(ctx);
+  });
+
+  // Backwards-compatible text triggers (if user types legacy label manually, route safely without cluttering main keyboard)
+  bot.hears(['💰 My Balance', 'My Balance', '📊 My Status', 'My Status'], async (ctx) => {
+    const { bound, keyboard } = await resolveBoundForCtx(ctx);
+    await memberFeatures.handleMyAccount(ctx, { db, bound, keyboard });
+  });
+
+  // Inline callbacks for 📈 My Progress -> PDF delivery
+  bot.action(/^prog_(month|year|full|cycle)_([^_]+)(?:_(\d+))?$/, async (ctx) => {
+    const [, rangeType, reqMemberId, cycleId] = ctx.match;
+    const { profile, bound, keyboard } = await resolveBoundForCtx(ctx);
+    if (ctx.callbackQuery) {
+      await ctx.answerCbQuery('Generating PDF...').catch(() => { });
+    }
     await memberFeatures.handleSendStatement(ctx, {
       db,
       bound,
       profile,
       format: 'pdf',
-      rangeType: 'month',
-      showSubmenu: true,
+      rangeType,
+      cycleId: cycleId ? Number(cycleId) : null,
+      requestedMemberId: reqMemberId,
+      showSubmenu: false,
       keyboard
     });
   });
 
-  bot.hears(['📅 This Month', 'This Month'], async (ctx) => {
-    const { profile, bound, keyboard } = await resolveBoundForCtx(ctx);
-    await memberFeatures.handleSendStatement(ctx, {
-      db, bound, profile, format: 'pdf', rangeType: 'month', showSubmenu: false, keyboard
-    });
-  });
-
-  bot.hears(['📆 This Year', 'This Year'], async (ctx) => {
-    const { profile, bound, keyboard } = await resolveBoundForCtx(ctx);
-    await memberFeatures.handleSendStatement(ctx, {
-      db, bound, profile, format: 'pdf', rangeType: 'year', showSubmenu: false, keyboard
-    });
-  });
-
-  bot.hears(['🗂️ Full History', 'Full History'], async (ctx) => {
-    const { profile, bound, keyboard } = await resolveBoundForCtx(ctx);
-    await memberFeatures.handleSendStatement(ctx, {
-      db, bound, profile, format: 'pdf', rangeType: 'full', showSubmenu: false, keyboard
-    });
-  });
-
-  bot.hears(['⬇ CSV', 'CSV'], async (ctx) => {
-    const { profile, bound, keyboard } = await resolveBoundForCtx(ctx);
-    await memberFeatures.handleSendStatement(ctx, {
-      db, bound, profile, format: 'csv', rangeType: 'month', showSubmenu: false, keyboard
-    });
-  });
-
-  // Statement Range / Archived / Admin-Member Callbacks
+  // Inline callbacks for 🧾 Report (PDF Statement / CSV Export / Archived / Admin Scope)
   bot.action(/^stmt_(pdf|csv)_(month|year|full|cycle)_([^_]+)(?:_(\d+))?$/, async (ctx) => {
     const [, format, rangeType, reqMemberId, cycleId] = ctx.match;
     const { profile, bound, keyboard } = await resolveBoundForCtx(ctx);
@@ -2569,11 +2632,11 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
     const members = await weeklyTracker.getActiveSavingsMembers(db);
     const buttons = members.map(m => [
       Markup.button.callback(`📄 ${m.name} (Full PDF)`, `stmt_pdf_full_${m.id}`),
-      Markup.button.callback(`⬇ CSV`, `stmt_csv_full_${m.id}`)
+      Markup.button.callback(`📊 CSV`, `stmt_csv_full_${m.id}`)
     ]);
     buttons.push([
-      Markup.button.callback('📊 Group Combined (Full PDF)', 'stmt_pdf_full_group'),
-      Markup.button.callback('⬇ Group CSV', 'stmt_csv_full_group')
+      Markup.button.callback('📄 Group Combined (Full PDF)', 'stmt_pdf_full_group'),
+      Markup.button.callback('📊 Group CSV', 'stmt_csv_full_group')
     ]);
     return ctx.reply(
       `👥 <b>Admin Statement Picker</b>\nSelect any single member or full group statement:`,
@@ -2595,7 +2658,6 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
     const profile = await getTelegramProfile(ctx);
     return memberFeatures.handleMemberHelp(ctx, {
       isAdmin: Boolean(profile?.isAdmin),
-      isSuperAdmin: Boolean(profile?.isSuperAdmin),
       keyboard: getMainKeyboard(profile)
     });
   };
