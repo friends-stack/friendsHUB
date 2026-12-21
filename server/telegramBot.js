@@ -227,7 +227,7 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
   };
 
   // Publish an uploaded document (PDF / Word / File) to Website Friends Chat + notify admins (including sender)
-  const publishDocumentToChat = async (profile, ctx, docMeta, { suppressBotNotify = false, scope = 'chat' } = {}) => {
+  const publishDocumentToChat = async (profile, ctx, docMeta, { suppressBotNotify = false, scope = 'chat', replyToId = null } = {}) => {
     const senderUser = profile.user || {
       id: 4,
       email: profile.isSuperAdmin ? 'ermiasgesgis@gmail.com' : 'admin@friends.local',
@@ -238,7 +238,7 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
 
     const result = await db.prepare(
       'INSERT INTO messages (sender_id, receiver_id, reply_to_id, content, media_url, media_type, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
-    ).run(senderUser.id, null, null, contentText, docMeta.fileUrl, docMeta.mediaType || 'file', now);
+    ).run(senderUser.id, null, replyToId || null, contentText, docMeta.fileUrl, docMeta.mediaType || 'file', now);
 
     await saveSharedMaterialRecord(profile, ctx, docMeta, scope);
 
@@ -250,7 +250,7 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
       sender_full_name: senderUser.full_name || senderUser.nickname || senderUser.email,
       sender_profile_picture: senderUser.profile_picture || null,
       receiver_id: null,
-      reply_to_id: null,
+      reply_to_id: replyToId || null,
       content: contentText,
       media_url: docMeta.fileUrl,
       media_type: docMeta.mediaType || 'file',
@@ -272,6 +272,8 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
         mediaUrl: docMeta.fileUrl,
         mediaType: docMeta.mediaType || 'file',
         receiverId: null,
+        replyToId: replyToId || null,
+        messageId: result.lastInsertRowid || null,
         uploadsDir: UPLOADS_DIR,
         via: 'Telegram'
       }).catch(console.error);
@@ -497,7 +499,7 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
   };
 
   // Helper to publish chat text to database and broadcast to Socket.IO
-  const publishChatMessage = async (profile, ctx, text) => {
+  const publishChatMessage = async (profile, ctx, text, replyToId = null) => {
     const senderUser = profile.user || {
       id: 4,
       email: profile.isSuperAdmin ? 'ermiasgesgis@gmail.com' : 'admin@friends.local',
@@ -507,15 +509,17 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
 
     const result = await db.prepare(
       'INSERT INTO messages (sender_id, receiver_id, reply_to_id, content, media_url, media_type, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
-    ).run(senderUser.id, null, null, text, null, 'text', now);
+    ).run(senderUser.id, null, replyToId || null, text, null, 'text', now);
 
     const broadcastMsg = {
       id: result.lastInsertRowid,
       sender_id: senderUser.id,
       sender_email: senderUser.email,
       sender_nickname: senderUser.nickname,
+      sender_full_name: senderUser.full_name || senderUser.nickname,
+      sender_profile_picture: senderUser.profile_picture || null,
       receiver_id: null,
-      reply_to_id: null,
+      reply_to_id: replyToId || null,
       content: text,
       media_url: null,
       media_type: 'text',
@@ -532,6 +536,8 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
       mediaUrl: null,
       mediaType: 'text',
       receiverId: null,
+      replyToId: replyToId || null,
+      messageId: result.lastInsertRowid || null,
       uploadsDir: UPLOADS_DIR,
       via: 'Telegram'
     }).catch(console.error);
@@ -3577,6 +3583,19 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
     // Check conversation state
     const state = userStates.get(tgId);
 
+    if (state?.action === 'awaiting_reply_msg') {
+      userStates.delete(tgId);
+      await publishChatMessage(profile, ctx, text, state.replyToId);
+
+      return ctx.reply(
+        `✅ <b>Reply sent to ${escapeHtml(state.targetName || 'Message')}!</b>\n\n"${escapeHtml(text)}"`,
+        {
+          parse_mode: 'HTML',
+          ...getMainKeyboard(profile)
+        }
+      );
+    }
+
     if (state?.action === 'awaiting_chat_post') {
       if (!profile.canPost) {
         userStates.delete(tgId);
@@ -3792,21 +3811,24 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
         );
       }
 
-      // Default: post photo to Friends Chat
+      // Default: post photo to Friends Chat (or reply to target message)
       const cleanCaption = rawCaption.replace(/^\/post\s*/i, '').trim();
       const now = new Date().toISOString();
+      const replyToId = state?.action === 'awaiting_reply_msg' ? state.replyToId : null;
 
       const result = await db.prepare(
         'INSERT INTO messages (sender_id, receiver_id, reply_to_id, content, media_url, media_type, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
-      ).run(senderUser.id, null, null, cleanCaption, fileUrl, 'image', now);
+      ).run(senderUser.id, null, replyToId || null, cleanCaption, fileUrl, 'image', now);
 
       const broadcastMsg = {
         id: result.lastInsertRowid,
         sender_id: senderUser.id,
         sender_email: senderUser.email,
         sender_nickname: senderUser.nickname,
+        sender_full_name: senderUser.full_name || senderUser.nickname,
+        sender_profile_picture: senderUser.profile_picture || null,
         receiver_id: null,
-        reply_to_id: null,
+        reply_to_id: replyToId || null,
         content: cleanCaption,
         media_url: fileUrl,
         media_type: 'image',
@@ -3814,7 +3836,7 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
       };
 
       io.to('private').emit('receive_message', broadcastMsg);
-      logAction(senderUser.id, 'TG_POST_PHOTO', `Posted photo to live chat`);
+      logAction(senderUser.id, 'TG_POST_PHOTO', replyToId ? `Replied with photo to msg #${replyToId}` : `Posted photo to live chat`);
 
       botNotifier.notifyNewChat({
         bot, db,
@@ -3823,12 +3845,16 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
         mediaUrl: fileUrl,
         mediaType: 'image',
         receiverId: null,
+        replyToId: replyToId || null,
+        messageId: result.lastInsertRowid || null,
         uploadsDir: UPLOADS_DIR,
         via: 'Telegram'
       }).catch(console.error);
 
       ctx.reply(
-        `📷 <b>Photo posted to Friends Chat!</b>`,
+        replyToId
+          ? `📷 <b>Photo reply sent to ${escapeHtml(state?.targetName || 'Message')}!</b>`
+          : `📷 <b>Photo posted to Friends Chat!</b>`,
         {
           parse_mode: 'HTML',
           ...getAdminKeyboard(profile.isSuperAdmin)
@@ -3915,7 +3941,21 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
         createdAt: Date.now()
       };
 
-      // If user explicitly chose "Post to Live Chat", post straight to chat immediately
+      // If user explicitly chose "Reply" or "Post to Live Chat", post straight to chat immediately
+      if (state?.action === 'awaiting_reply_msg') {
+        await publishDocumentToChat(profile, ctx, docMeta, { replyToId: state.replyToId });
+        await ctx.reply(
+          `✅ <b>Document Reply Sent to ${escapeHtml(state.targetName || 'Message')}!</b>\n\n` +
+          `${docMeta.docIcon} <b>File:</b> <code>${escapeHtml(docMeta.originalName)}</code> (${formatFileSize(docMeta.sizeBytes)})` +
+          (caption ? `\n📝 <b>Note:</b> "${escapeHtml(caption)}"` : ''),
+          {
+            parse_mode: 'HTML',
+            ...getMainKeyboard(profile)
+          }
+        );
+        return;
+      }
+
       if (state?.action === 'awaiting_chat_post') {
         await publishDocumentToChat(profile, ctx, docMeta);
         docMeta.alreadyNotifiedAdmins = true;
@@ -4083,6 +4123,65 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
     await ctx.answerCbQuery('Cancelled');
     await ctx.editMessageText('❌ Document sharing cancelled.').catch(() => { });
     await ctx.reply('🏠 Main Menu restored.', getMainKeyboard(profile)).catch(() => { });
+  });
+
+  // Inline action: reply_msg_<id> (Reply to a specific chat message from Telegram notification)
+  bot.action(/^reply_msg_(\d+)$/, async (ctx) => {
+    const targetMsgId = Number(ctx.match[1]);
+    const tgId = ctx.from?.id?.toString();
+    const profile = await getTelegramProfile(ctx);
+    if (!profile?.canView) {
+      return ackCb(ctx, '🔒 Please bind your account first.', { show_alert: true });
+    }
+    ackCb(ctx);
+
+    let targetName = 'Message';
+    let previewText = '';
+    try {
+      const targetMsg = await db.prepare(
+        `SELECT m.sender_id, m.content, m.media_type, u.nickname, u.full_name, u.email
+         FROM messages m
+         LEFT JOIN users u ON (
+           m.sender_id = u.id
+           OR (m.sender_id = 4 AND (u.id = 1 OR u.email = 'ermiasgesgis@gmail.com'))
+           OR (m.sender_id = 5 AND (u.id = 12 OR u.email = 'teshomeneri8@gmail.com'))
+           OR (m.sender_id = 6 AND (u.id = 10 OR u.email = 'dirshageb@gmail.com'))
+         )
+         WHERE m.id = ?`
+      ).get(targetMsgId);
+
+      if (targetMsg) {
+        if (Number(targetMsg.sender_id) === 0 || targetMsg.media_type === 'announcement') {
+          targetName = 'System';
+        } else if (targetMsg.nickname && String(targetMsg.nickname).trim()) {
+          targetName = String(targetMsg.nickname).trim();
+        } else if (targetMsg.full_name && String(targetMsg.full_name).trim()) {
+          targetName = String(targetMsg.full_name).trim().split(/\s+/)[0];
+        } else if (targetMsg.email) {
+          targetName = String(targetMsg.email).split('@')[0];
+        }
+        if (targetMsg.content && String(targetMsg.content).trim()) {
+          const raw = String(targetMsg.content).trim();
+          previewText = raw.length > 90 ? `${raw.slice(0, 87)}...` : raw;
+        } else if (targetMsg.media_type && targetMsg.media_type !== 'text') {
+          previewText = `[${targetMsg.media_type} attachment]`;
+        }
+      }
+    } catch (e) { }
+
+    userStates.set(tgId, {
+      action: 'awaiting_reply_msg',
+      replyToId: targetMsgId,
+      targetName
+    });
+
+    await ctx.reply(
+      `↩️ <b>Replying to ${escapeHtml(targetName)}'s msg</b>\n` +
+      (previewText ? `💭 <i>"${escapeHtml(previewText)}"</i>\n\n` : '\n') +
+      `Send your reply now (text, photo, or PDF/Word document):\n\n` +
+      `<i>(Tap ❌ Cancel below if you change your mind)</i>`,
+      { parse_mode: 'HTML', ...getCancelKeyboard() }
+    );
   });
 
   // Inline action: publish_chat

@@ -2749,7 +2749,7 @@ io.on('connection', (socket) => {
     // Check if messaging is globally enabled
     const msgSetting = await db.prepare("SELECT value FROM system_settings WHERE key = 'messaging_enabled'").get();
     const messagingEnabled = msgSetting?.value === 'true';
-    const sender = await db.prepare('SELECT email, role FROM users WHERE id = ?').get(senderId);
+    const sender = await db.prepare('SELECT id, email, role, nickname, full_name, profile_picture FROM users WHERE id = ?').get(senderId);
 
     if (!messagingEnabled && sender?.role !== 'super_admin') return;
 
@@ -2761,6 +2761,9 @@ io.on('connection', (socket) => {
         id: result.lastInsertRowid,
         sender_id: senderId,
         sender_email: sender.email,
+        sender_nickname: sender.nickname,
+        sender_full_name: sender.full_name,
+        sender_profile_picture: sender.profile_picture || null,
         receiver_id: receiverId || null,
         reply_to_id: replyToId || null,
         content, media_url, media_type,
@@ -2785,6 +2788,8 @@ io.on('connection', (socket) => {
           mediaUrl: media_url,
           mediaType: media_type,
           receiverId,
+          replyToId: replyToId || null,
+          messageId: result.lastInsertRowid || null,
           uploadsDir: UPLOADS_DIR,
           via: 'Live Chat'
         }).catch(console.error);

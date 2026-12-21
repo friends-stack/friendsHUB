@@ -650,15 +650,18 @@ const notifyLoginAttempt = async ({ bot, db, email, ip }) => {
   );
 };
 
+const getShortDisplayName = (u) => {
+  if (!u) return 'Member';
+  if (u.nickname && String(u.nickname).trim()) return String(u.nickname).trim();
+  if (u.full_name && String(u.full_name).trim()) return String(u.full_name).trim().split(/\s+/)[0];
+  if (u.email && String(u.email).trim()) return String(u.email).trim().split('@')[0];
+  return 'Member';
+};
+
 /**
- * 2. NEW CHATS NOTIFICATION
- * 💬 NEW CHAT MESSAGE
- * 👤 From: dirshageb@gmail.com
- * 📍 Via: Live Chat (or Telegram)
- * 📅 Nov 19, 2026 | ⏰ 09:19 PM
- * 💭 Message: "Hello!"
+ * 2. NEW CHATS NOTIFICATION (with Reply header & inline Reply button)
  */
-const notifyNewChat = async ({ bot, db, sender, content, mediaUrl, mediaType, receiverId, uploadsDir, via = 'Live Chat', excludeTgId = null }) => {
+const notifyNewChat = async ({ bot, db, sender, content, mediaUrl, mediaType, receiverId, replyToId = null, messageId = null, uploadsDir, via = 'Live Chat', excludeTgId = null }) => {
   if (!bot) return;
 
   const time = getAddisTime();
@@ -666,17 +669,57 @@ const notifyNewChat = async ({ bot, db, sender, content, mediaUrl, mediaType, re
   const fromDisplay = sender?.email || sender?.nickname || sender?.full_name || 'Member';
   const viaDisplay = via || (receiverId ? 'Private Message' : 'Live Chat');
 
+  let headerLine = `💬 <b>NEW CHAT MESSAGE</b>`;
+  let replyPreviewLine = null;
+
+  if (replyToId && db) {
+    try {
+      const parentMsg = await db.prepare(
+        `SELECT m.sender_id, m.content, m.media_type, u.nickname, u.full_name, u.email
+         FROM messages m
+         LEFT JOIN users u ON (
+           m.sender_id = u.id
+           OR (m.sender_id = 4 AND (u.id = 1 OR u.email = 'ermiasgesgis@gmail.com'))
+           OR (m.sender_id = 5 AND (u.id = 12 OR u.email = 'teshomeneri8@gmail.com'))
+           OR (m.sender_id = 6 AND (u.id = 10 OR u.email = 'dirshageb@gmail.com'))
+         )
+         WHERE m.id = ?`
+      ).get(replyToId);
+
+      const replierName = getShortDisplayName(sender);
+      let targetName = 'Member';
+      if (parentMsg) {
+        if (Number(parentMsg.sender_id) === 0 || parentMsg.media_type === 'announcement') {
+          targetName = 'System';
+        } else {
+          targetName = getShortDisplayName(parentMsg);
+        }
+        if (parentMsg.content && String(parentMsg.content).trim()) {
+          const rawPrev = String(parentMsg.content).trim();
+          replyPreviewLine = `↪️ <b>Replying to:</b> "${escapeHtml(rawPrev.length > 70 ? `${rawPrev.slice(0, 67)}...` : rawPrev)}"`;
+        } else if (parentMsg.media_type && parentMsg.media_type !== 'text') {
+          replyPreviewLine = `↪️ <b>Replying to:</b> [${escapeHtml(parentMsg.media_type)} attachment]`;
+        }
+      }
+      headerLine = `↩️ <b>${escapeHtml(replierName)} replied to ${escapeHtml(targetName)}'s msg</b>`;
+    } catch (e) { }
+  }
+
   const resolved = mediaUrl
     ? await resolveTelegramFileSource({ db, mediaUrl, uploadsDir })
     : null;
 
   const captionLines = [
-    `💬 <b>NEW CHAT MESSAGE</b>`,
+    headerLine,
     ``,
     `👤 <b>From:</b> ${escapeHtml(fromDisplay)}`,
     `📍 <b>Via:</b> ${escapeHtml(viaDisplay)}`,
     `📅 ${date} | ⏰ ${time}`
   ];
+
+  if (replyPreviewLine) {
+    captionLines.push(replyPreviewLine);
+  }
 
   if (resolved && mediaType !== 'image') {
     captionLines.push(`📄 <b>File:</b> <code>${escapeHtml(resolved.filename)}</code>`);
@@ -689,6 +732,9 @@ const notifyNewChat = async ({ bot, db, sender, content, mediaUrl, mediaType, re
   }
 
   const caption = captionLines.join('\n');
+  const replyMarkup = (messageId !== null && messageId !== undefined)
+    ? Markup.inlineKeyboard([[Markup.button.callback('↩️ Reply', `reply_msg_${messageId}`)]])
+    : {};
 
   if (mediaUrl) {
     const excludeSet = new Set(
@@ -698,15 +744,15 @@ const notifyNewChat = async ({ bot, db, sender, content, mediaUrl, mediaType, re
     if (recipients.length === 0) return;
 
     if (mediaType === 'image') {
-      await sendMediaToRecipients(bot, recipients, 'photo', resolved, caption);
+      await sendMediaToRecipients(bot, recipients, 'photo', resolved, caption, replyMarkup);
       return;
     } else {
-      await sendMediaToRecipients(bot, recipients, 'document', resolved, caption);
+      await sendMediaToRecipients(bot, recipients, 'document', resolved, caption, replyMarkup);
       return;
     }
   }
 
-  await sendToAllAdmins(bot, db, caption);
+  await sendToAllAdmins(bot, db, caption, replyMarkup);
 };
 
 /**
