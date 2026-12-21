@@ -1875,15 +1875,12 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
   // Direct Command & Button: 🌐 Open Website (opens external browser / Chrome, never Telegram WebApp)
   const handleOpenWebsite = async (ctx) => {
     const text =
-      `🌐 <b>F.R.I.E.N.D.S WEBSITE (CHROME)</b>\n\n` +
-      `Tap a button below to open FriendsHUB in Chrome / your default browser:\n` +
-      `🔗 Public Site: <a href="${WEBSITE_URL}">${WEBSITE_URL}</a>\n` +
-      `🔒 Private Portal: <a href="${memberFeatures.DASHBOARD_URL}">${memberFeatures.DASHBOARD_URL}</a>\n\n` +
-      `💡 <i>Tip on Android: if Telegram opens the page inside its in-app viewer, tap <b>⋮</b> (top right) → <b>Open in Chrome</b> (or disable In-App Browser in Telegram Settings → Chat Settings).</i>`;
+      `🌐 <b>F.R.I.E.N.D.S WEBSITE</b>\n\n` +
+      `Tap a button below to open in Chrome\n` +
+      `🔗 URL: <a href="${WEBSITE_URL}">${WEBSITE_URL}</a>`;
 
     const inlineBtn = Markup.inlineKeyboard([
-      [Markup.button.url('🚀 Open Website in Chrome', WEBSITE_URL)],
-      [Markup.button.url('🔒 Open Private Portal in Chrome', memberFeatures.DASHBOARD_URL)]
+      [Markup.button.url('🚀 Open in Chrome', WEBSITE_URL)]
     ]);
 
     return ctx.reply(text, {
