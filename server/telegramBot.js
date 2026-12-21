@@ -1872,19 +1872,25 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
   bot.hears(['📊 Financial Review', 'Financial Review', '📊 Financial Summary', 'Financial Summary', '/finance', '/financialsummary', '/review'], handleFinancialSummary);
   bot.command(['finance', 'financialsummary', 'review'], handleFinancialSummary);
 
-  // Direct Command & Button: 🌐 Open Website
+  // Direct Command & Button: 🌐 Open Website (opens external browser / Chrome, never Telegram WebApp)
   const handleOpenWebsite = async (ctx) => {
     const text =
-      `🌐 <b>F.R.I.E.N.D.S PLATFORM PORTAL</b>\n\n` +
-      `Click the button below to launch the official website:\n` +
-      `🔗 <a href="${WEBSITE_URL}">${WEBSITE_URL}</a>`;
+      `🌐 <b>F.R.I.E.N.D.S WEBSITE (CHROME)</b>\n\n` +
+      `Tap a button below to open FriendsHUB in Chrome / your default browser:\n` +
+      `🔗 Public Site: <a href="${WEBSITE_URL}">${WEBSITE_URL}</a>\n` +
+      `🔒 Private Portal: <a href="${memberFeatures.DASHBOARD_URL}">${memberFeatures.DASHBOARD_URL}</a>\n\n` +
+      `💡 <i>Tip on Android: if Telegram opens the page inside its in-app viewer, tap <b>⋮</b> (top right) → <b>Open in Chrome</b> (or disable In-App Browser in Telegram Settings → Chat Settings).</i>`;
 
     const inlineBtn = Markup.inlineKeyboard([
-      [Markup.button.url('🚀 Open FriendsHUB in Browser', WEBSITE_URL)],
-      [Markup.button.webApp('📱 Launch in Telegram WebApp', WEBSITE_URL)]
+      [Markup.button.url('🚀 Open Website in Chrome', WEBSITE_URL)],
+      [Markup.button.url('🔒 Open Private Portal in Chrome', memberFeatures.DASHBOARD_URL)]
     ]);
 
-    return ctx.reply(text, { parse_mode: 'HTML', ...inlineBtn });
+    return ctx.reply(text, {
+      parse_mode: 'HTML',
+      disable_web_page_preview: true,
+      ...inlineBtn
+    });
   };
 
   bot.hears(['🌐 Open Website', 'Open Website', '/website', '/site', 'website'], handleOpenWebsite);
