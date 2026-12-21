@@ -31,6 +31,33 @@ function formatEtb(amount) {
   return num < 0 ? `-ETB ${absFormatted}` : `ETB ${absFormatted}`;
 }
 
+function formatWholeOrEtb(amount) {
+  const num = Number(amount || 0);
+  const abs = Math.abs(num);
+  const formatted = Number.isInteger(abs)
+    ? abs.toLocaleString('en-US', { maximumFractionDigits: 0 })
+    : abs.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  return num < 0 ? `-ETB ${formatted}` : `ETB ${formatted}`;
+}
+
+function countConsecutiveMissedWeeks(weeklyRecords = []) {
+  if (!Array.isArray(weeklyRecords) || weeklyRecords.length === 0) return 0;
+  const sorted = [...weeklyRecords].sort((a, b) => String(a.due_date || '').localeCompare(String(b.due_date || '')));
+  let streak = 0;
+  for (let i = sorted.length - 1; i >= 0; i--) {
+    const rec = sorted[i];
+    if (rec.status === 'missed') {
+      streak++;
+    } else if (rec.status === 'pending' || rec.status === 'partial') {
+      if (!rec.is_closed) continue;
+      break;
+    } else {
+      break;
+    }
+  }
+  return streak;
+}
+
 function formatCompactNum(amount) {
   const n = Number(amount || 0);
   if (n >= 1000000) return `${(n / 1000000).toFixed(1)}M`;
@@ -476,6 +503,7 @@ async function buildStatementData(db, {
       const missed = Math.max(0, expected - paid);
       const sharePct = shareDenom > 0 ? ((paid / shareDenom) * 100) : 0;
       const consistencyPct = expected > 0 ? Math.min(100, (paid / expected) * 100) : 100;
+      const isInactive = m.status === 'inactive' || (m.missed_weeks_count >= 3) || (expected > paid && missed >= 600);
       return {
         member_id: m.id,
         member_name: m.name || 'Deleted Member',
@@ -485,7 +513,7 @@ async function buildStatementData(db, {
         percent: Number(sharePct.toFixed(1)),
         consistency_pct: Number(consistencyPct.toFixed(1)),
         advance_balance: 0,
-        status: missed > 0 ? 'MISSED' : 'ON TRACK'
+        status: isInactive ? 'Inactive' : 'Active'
       };
     };
 
@@ -774,6 +802,8 @@ async function buildStatementData(db, {
     const consistencyPct = dueCount > 0 ? ((paidCount / dueCount) * 100) : (mPaidPeriod > 0 ? 100 : 0);
 
     const pct = denom > 0 ? ((mPaidPeriod / denom) * 100) : 0;
+    const consecutiveMissed = countConsecutiveMissedWeeks(sum?.weekly_records);
+    const activityStatus = (m.status === 'inactive' || consecutiveMissed >= 3) ? 'Inactive' : 'Active';
     return {
       member_id: m.id,
       member_name: m.name,
@@ -783,7 +813,7 @@ async function buildStatementData(db, {
       percent: Number(pct.toFixed(1)),
       consistency_pct: Number(consistencyPct.toFixed(1)),
       advance_balance: sum ? sum.surplus_amount : 0,
-      status: mMissedPeriod > 0 ? 'MISSED' : ((sum?.surplus_amount || 0) > 0 ? 'ADVANCE' : 'ON TRACK')
+      status: activityStatus
     };
   };
 
@@ -1494,13 +1524,13 @@ function generateYearlyPerformancePdf(data) {
     allowPagination: false,
     emptyText: `No investments active or completed during ${ym.year}.`,
     columns: [
-      { key: 'project_name', label: 'Project Name', width: 128, maxChars: 24, font: 'F2' },
-      { key: 'start_date', label: 'Started (D/M/Y)', width: 72 },
-      { key: 'capital_in', label: 'Capital In', width: 76, value: r => formatEtb(r.capital_in) },
-      { key: 'profit', label: 'Profit', width: 70, value: r => formatEtb(r.profit), rgb: r => r.profit > 0 ? [0.05, 0.48, 0.2] : [0.3, 0.35, 0.42] },
-      { key: 'roi_percent', label: 'ROI %', width: 46, value: r => `${r.roi_percent}%` },
+      { key: 'project_name', label: 'Project Name', width: 120, maxChars: 22, font: 'F2' },
+      { key: 'start_date', label: 'Started (D/M/Y)', width: 70 },
+      { key: 'capital_in', label: 'Invested Amount', width: 78, value: r => formatEtb(r.capital_in) },
+      { key: 'profit', label: 'Profit', width: 68, value: r => formatEtb(r.profit), rgb: r => r.profit > 0 ? [0.05, 0.48, 0.2] : [0.3, 0.35, 0.42] },
+      { key: 'roi_percent', label: 'ROI %', width: 44, value: r => `${r.roi_percent}%` },
       {
-        key: 'status_date_label', label: 'Status / Date (D/M/Y)', width: CONTENT_W - 392, font: 'F2', maxChars: 28,
+        key: 'status_date_label', label: 'Status / Date (D/M/Y)', width: CONTENT_W - 380, font: 'F2', maxChars: 28,
         rgb: r => r.status === 'ACTIVE' ? [0.1, 0.35, 0.78] : [0.05, 0.48, 0.2]
       }
     ],
@@ -1544,7 +1574,7 @@ function generateYearlyPerformancePdf(data) {
       missed: formatEtb(memMissedSum),
       percent: memRows.length > 1 ? '100.0%' : `${memRows[0]?.percent ?? 100}%`,
       consistency_pct: `${ym.consistencyRate}%`,
-      status: memMissedSum > 0 ? 'ACTION REQ' : 'ON TRACK'
+      status: memRows.some(r => r.status === 'Inactive') ? 'Inactive' : 'Active'
     }
   });
 
@@ -1564,22 +1594,26 @@ function generateCompleteArchivePdf(data) {
   c.setY(c.PAGE_H - 36);
 
   // Official Brand & Legal Title Header
+  const scopeShort = data.isArchived
+    ? `${data.scopeMember ? data.scopeMember.name : 'All Friends'} - ${data.cycle?.name || 'Archived Cycle'}`
+    : `${data.scopeMember ? data.scopeMember.name : 'All Friends'} - Full History`;
+
   c.addRect(LEFT, c.getY() - 56, CONTENT_W, 58, [0.043, 0.478, 0.212]);
-  c.addText('F.R.I.E.N.D.S SAVING & INVESTMENT CLUB', LEFT + 12, c.getY() - 17, { font: 'F2', size: 13.5, rgb: [1, 1, 1] });
-  c.addText('OFFICIAL COMPLETE FINANCIAL ARCHIVE & AUDIT LEDGER', LEFT + 12, c.getY() - 32, { font: 'F2', size: 9, rgb: [0.88, 1, 0.9] });
-  c.addText(`Scope: ${data.scopeTitle}`, LEFT + 12, c.getY() - 46, { font: 'F1', size: 8.2, rgb: [0.9, 0.98, 0.92], maxChars: 68 });
-  c.addText(`Executed: ${data.generatedAt} (EAT)`, RIGHT - 135, c.getY() - 17, { font: 'F1', size: 8.2, rgb: [0.9, 0.98, 0.92] });
+  c.addText('F.R.I.E.N.D.S SAVING & INVESTMENT GROUP', LEFT + 12, c.getY() - 17, { font: 'F2', size: 13.5, rgb: [1, 1, 1] });
+  c.addText('OFFICIAL COMPLETE FINANCIAL RECORD & AUDIT ACCOUNT', LEFT + 12, c.getY() - 32, { font: 'F2', size: 8.8, rgb: [0.88, 1, 0.9] });
+  c.addText(scopeShort, LEFT + 12, c.getY() - 46, { font: 'F1', size: 8.4, rgb: [0.9, 0.98, 0.92], maxChars: 68 });
+  c.addText(`Executed: ${data.generatedAt}`, RIGHT - 135, c.getY() - 17, { font: 'F1', size: 8.2, rgb: [0.9, 0.98, 0.92] });
   if (data.isArchived) {
     c.addText('STATUS: ARCHIVED / READ-ONLY', RIGHT - 145, c.getY() - 32, { font: 'F2', size: 8.2, rgb: [1, 0.92, 0.55] });
   } else {
-    c.addText(`Inception: ${data.clubStartDate}`, RIGHT - 135, c.getY() - 32, { font: 'F1', size: 8.2, rgb: [0.88, 1, 0.9] });
+    c.addText(`Started : ${data.clubStartDate}`, RIGHT - 135, c.getY() - 32, { font: 'F1', size: 8.2, rgb: [0.88, 1, 0.9] });
   }
   c.subY(64);
 
   // Official Legal / Attestation Clause Box
   const certH = 44;
   c.addRect(LEFT, c.getY() - certH, CONTENT_W, certH, [0.96, 0.985, 0.97], [0.75, 0.85, 0.78]);
-  c.addText(`OFFICIAL RECORD CERTIFICATION | Club Inception: ${data.clubStartDate} | Continuous Age: ${data.clubAge.text}`, LEFT + 8, c.getY() - 13, { font: 'F2', size: 8.2, rgb: [0.05, 0.32, 0.14] });
+  c.addText(`OFFICIAL RECORD CERTIFICATION | Started: ${data.clubStartDate} | Continuous Age: ${data.clubAge.text}`, LEFT + 8, c.getY() - 13, { font: 'F2', size: 8.2, rgb: [0.05, 0.32, 0.14] });
   c.addText('This official archive certifies all cumulative member contributions, missed carry-forward obligations, active and completed capital deployments,', LEFT + 8, c.getY() - 25, { font: 'F1', size: 7.4, rgb: [0.22, 0.28, 0.35] });
   c.addText(data.isArchived ? 'and immutable historical snapshot records verified under F.R.I.E.N.D.S bylaws (read-only archived ledger).' : 'and cycle reserves recorded in the official F.R.I.E.N.D.S registry as of the execution date shown above.', LEFT + 8, c.getY() - 36, { font: 'F1', size: 7.4, rgb: [0.22, 0.28, 0.35] });
   c.subY(certH + 10);
@@ -1590,17 +1624,23 @@ function generateCompleteArchivePdf(data) {
     c.subY(26);
   }
 
-  // Lifetime Summary KPIs
-  c.addText('SECTION I - LIFETIME CLUB & ARCHIVE TOTALS', LEFT, c.getY(), { font: 'F2', size: 9.8, rgb: [0.06, 0.1, 0.16] });
+  // SECTION I - GENERAL HISTORY KPIs
+  c.addText('SECTION I - GENERAL HISTORY', LEFT, c.getY(), { font: 'F2', size: 9.8, rgb: [0.06, 0.1, 0.16] });
   c.subY(6);
   c.drawKpiGrid([
-    { label: 'LIFETIME CLUB COLLECTED', val: formatEtb(data.summary.club_total_collected), sub: `Scope Total: ${formatEtb(data.summary.total_collected)}` },
-    { label: 'AVAILABLE WORKING CAPITAL', val: formatEtb(data.summary.available_capital), sub: 'Cash & Bank liquidity reserve' },
-    { label: 'TOTAL CAPITAL INVESTED', val: formatEtb(data.summary.invested_total), sub: `${data.summary.investments_count} project(s) (${data.summary.active_investments_count} active)` },
-    { label: 'TOTAL REALIZED PROFIT', val: formatEtb(data.summary.realized_profit), sub: 'Audited completed returns' },
-    { label: 'MONEY AT WORK (ACTIVE)', val: formatEtb(data.summary.money_at_work), sub: 'Deployed active capital' },
     {
-      label: 'OUTSTANDING / MISSED DEBT',
+      label: 'TOTAL SAVING',
+      val: formatWholeOrEtb(data.summary.club_total_collected),
+      sub: data.scopeMember
+        ? `Individual: ${formatWholeOrEtb(data.summary.total_collected)}`
+        : `All Members Total: ${formatWholeOrEtb(data.summary.total_collected)}`
+    },
+    { label: 'REMAINING BALANCE', val: formatWholeOrEtb(data.summary.available_capital), sub: 'Money in hand' },
+    { label: 'INVESTMENT HISTORY', val: formatEtb(data.summary.invested_total), sub: `${data.summary.investments_count} project(s) (${data.summary.active_investments_count} active)` },
+    { label: 'TOTAL PROFIT', val: formatEtb(data.summary.realized_profit), sub: 'Audited completed returns' },
+    { label: 'MONEY AT WORK (Currently)', val: formatEtb(data.summary.money_at_work), sub: 'Deployed active capital' },
+    {
+      label: 'TOTAL MISSED DEBT',
       val: formatEtb(data.summary.missed_outstanding),
       valRgb: data.summary.missed_outstanding > 0 ? [0.82, 0.14, 0.14] : [0.05, 0.45, 0.2],
       sub: data.summary.missed_outstanding > 0 ? 'Pending arrears' : 'All obligations settled'
@@ -1608,26 +1648,28 @@ function generateCompleteArchivePdf(data) {
   ], 3, 35);
   c.subY(4);
 
-  // SECTION II - ALL MEMBERS SUMMARY (Table rows + columns + TOTAL)
+  // SECTION II - ALL MEMBERS SUMMARY (AUDITED STANDINGS)
   const allMembers = (data.allMembersSummary && data.allMembersSummary.length > 0) ? data.allMembersSummary : data.memberBreakdown;
   const sumMemPaid = allMembers.reduce((s, r) => s + Number(r.paid || 0), 0);
   const sumMemMissed = allMembers.reduce((s, r) => s + Number(r.missed || 0), 0);
   const sumMemAdv = allMembers.reduce((s, r) => s + Number(r.advance_balance || 0), 0);
   const sumMemPct = allMembers.reduce((s, r) => s + Number(r.percent || 0), 0);
+  const activeCount = allMembers.filter(m => m.status === 'Active').length;
+  const inactiveCount = allMembers.filter(m => m.status === 'Inactive').length;
 
   c.drawTable({
     sectionTitle: 'SECTION II - ALL MEMBERS SUMMARY (AUDITED STANDINGS)',
     rowHeight: 16,
-    fontSize: 7.6,
+    fontSize: 7.5,
     emptyText: 'No members registered.',
     columns: [
       { key: 'member_name', label: 'Member Name', width: 138, maxChars: 26, font: 'F2' },
-      { key: 'paid', label: 'Lifetime Paid', width: 88, value: r => formatEtb(r.paid), rgb: [0.05, 0.48, 0.2] },
+      { key: 'paid', label: 'Total Saving', width: 88, value: r => formatEtb(r.paid), rgb: [0.05, 0.48, 0.2] },
       { key: 'missed', label: 'Missed / Owed', width: 80, value: r => formatEtb(r.missed), rgb: r => r.missed > 0 ? [0.82, 0.14, 0.14] : [0.3, 0.35, 0.42] },
-      { key: 'advance_balance', label: 'Advance', width: 68, value: r => formatEtb(r.advance_balance || 0) },
+      { key: 'advance_balance', label: 'Stored', width: 68, value: r => formatEtb(r.advance_balance || 0) },
       { key: 'percent', label: 'Share %', width: 46, value: r => `${r.percent}%` },
       { key: 'consistency_pct', label: 'Consist.', width: 48, value: r => `${r.consistency_pct ?? 100}%` },
-      { key: 'status', label: 'Status', width: CONTENT_W - 468, font: 'F2', rgb: r => r.missed > 0 ? [0.82, 0.14, 0.14] : [0.05, 0.48, 0.2] }
+      { key: 'status', label: 'Status', width: CONTENT_W - 468, font: 'F2', rgb: r => r.status === 'Inactive' ? [0.82, 0.14, 0.14] : [0.05, 0.48, 0.2] }
     ],
     rows: allMembers,
     totalsRow: {
@@ -1637,12 +1679,15 @@ function generateCompleteArchivePdf(data) {
       advance_balance: formatEtb(sumMemAdv),
       percent: `${Math.min(100, Number(sumMemPct.toFixed(1)))}%`,
       consistency_pct: '-',
-      status: sumMemMissed > 0 ? 'OWING' : 'BALANCED',
-      _rgb: { missed: sumMemMissed > 0 ? [0.82, 0.14, 0.14] : [0.04, 0.25, 0.12] }
+      status: inactiveCount > 0 ? `${activeCount} Act/${inactiveCount} Inact` : 'Active',
+      _rgb: {
+        missed: sumMemMissed > 0 ? [0.82, 0.14, 0.14] : [0.04, 0.25, 0.12],
+        status: inactiveCount > 0 ? [0.82, 0.14, 0.14] : [0.05, 0.48, 0.2]
+      }
     }
   });
 
-  // SECTION III - INVESTMENTS SNAPSHOT & COMPLETE ROI REGISTER (Start Date + D/M/Y Status + TOTAL)
+  // SECTION III - INVESTMENTS SNAPSHOT & COMPLETE ROI REGISTER (Start Date + Return + D/M/Y Status + TOTAL)
   const totCapIn = data.roiRows.reduce((s, r) => s + Number(r.capital_in || 0), 0);
   const totCapOut = data.roiRows.reduce((s, r) => s + Number(r.capital_out || 0), 0);
   const totProfit = data.roiRows.reduce((s, r) => s + Number(r.profit || 0), 0);
@@ -1654,14 +1699,18 @@ function generateCompleteArchivePdf(data) {
     fontSize: 6.9,
     emptyText: 'No investment deployments recorded.',
     columns: [
-      { key: 'project_name', label: 'Project Name', width: 118, maxChars: 25, font: 'F2' },
-      { key: 'start_date', label: 'Started (D/M/Y)', width: 66 },
-      { key: 'capital_in', label: 'Capital In', width: 64, value: r => formatEtb(r.capital_in) },
-      { key: 'capital_out', label: 'Capital Out', width: 64, value: r => formatEtb(r.capital_out) },
-      { key: 'profit', label: 'Profit', width: 56, value: r => formatEtb(r.profit), rgb: r => r.profit > 0 ? [0.05, 0.48, 0.2] : [0.3, 0.35, 0.42] },
-      { key: 'roi_percent', label: 'ROI %', width: 36, value: r => `${r.roi_percent}%` },
+      { key: 'project_name', label: 'Project Name', width: 106, maxChars: 22, font: 'F2' },
+      { key: 'start_date', label: 'Started (D/M/Y)', width: 64 },
+      { key: 'capital_in', label: 'Invested Amount', width: 74, value: r => formatEtb(r.capital_in) },
       {
-        key: 'status_date_label', label: 'Status Date (D/M/Y)', width: CONTENT_W - 404, font: 'F2', maxChars: 28,
+        key: 'capital_out', label: 'Return', width: 64,
+        value: r => formatEtb(r.capital_out),
+        rgb: r => r.capital_out > 0 ? [0.05, 0.48, 0.2] : [0.35, 0.4, 0.48]
+      },
+      { key: 'profit', label: 'Profit', width: 54, value: r => formatEtb(r.profit), rgb: r => r.profit > 0 ? [0.05, 0.48, 0.2] : [0.3, 0.35, 0.42] },
+      { key: 'roi_percent', label: 'ROI %', width: 34, value: r => `${r.roi_percent}%` },
+      {
+        key: 'status_date_label', label: 'Status Date (D/M/Y)', width: CONTENT_W - 396, font: 'F2', maxChars: 27,
         rgb: r => r.status === 'ACTIVE' ? [0.1, 0.35, 0.78] : [0.05, 0.48, 0.2]
       }
     ],
