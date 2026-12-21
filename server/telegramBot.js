@@ -655,6 +655,7 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
         Markup.button.callback('📢 Broadcast Announcement', 'menu_post_announce')
       ],
       [
+        Markup.button.callback('🔙 Go Back', ctx.callbackQuery ? 'admin_panel_home' : 'rpt_back_home'),
         Markup.button.callback('❌ Cancel', 'menu_post_cancel')
       ]
     ];
@@ -958,7 +959,7 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
 
     buttons.push([
       Markup.button.callback('🔄 Refresh', 'msg_refresh'),
-      Markup.button.callback('🔙 Back to Main Menu', 'msg_main_menu')
+      Markup.button.callback('🔙 Go Back', state.fromAdminPanel ? 'admin_panel_home' : 'msg_main_menu')
     ]);
 
     const keyboard = Markup.inlineKeyboard(buttons);
@@ -1022,7 +1023,7 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
     ackCb(ctx);
     const tgId = ctx.from.id.toString();
     // Fresh launch: initialize with page 1
-    msgViewerStates.set(tgId, { page: 1, startDate: null, endDate: null, dateLabel: null, query: null });
+    msgViewerStates.set(tgId, { page: 1, startDate: null, endDate: null, dateLabel: null, query: null, fromAdminPanel: Boolean(ctx.callbackQuery) });
     await renderMessageView(ctx, tgId, Boolean(ctx.callbackQuery));
   };
   bot.hears(['👥 View Messages', '/messages', '5', 'View Messages', 'messages'], handleViewMessages);
@@ -1711,6 +1712,9 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
       [
         Markup.button.callback(`🚫 Rejected (${rejectedCount})`, 'req_menu_rejected'),
         Markup.button.callback('🔄 Refresh', 'req_menu_refresh')
+      ],
+      [
+        Markup.button.callback('🔙 Go Back', ctx.callbackQuery ? 'admin_panel_home' : 'rpt_back_home')
       ]
     ];
 
@@ -1908,11 +1912,22 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
       if (ctx.callbackQuery) return ackCb(ctx, '⛔ Access Denied: Only Admins can view the full financial summary.', { show_alert: true });
       return ctx.reply('⛔ Access Denied: Only Admins can view the full financial summary.', getMainKeyboard(profile));
     }
+    const isFromCb = Boolean(ctx.callbackQuery);
     ackCb(ctx);
     try {
       const totals = await botNotifier.calculateFinancialTotals(db);
       const text = botNotifier.formatFinancialSummaryText(totals);
-      return ctx.reply(text, { parse_mode: 'HTML', ...getMainKeyboard(profile) });
+      if (isFromCb) {
+        return respondWithCard(
+          ctx,
+          text,
+          Markup.inlineKeyboard([[Markup.button.callback('🔙 Go Back', 'admin_panel_home')]])
+        );
+      }
+      return ctx.reply(text, {
+        parse_mode: 'HTML',
+        ...Markup.inlineKeyboard([[Markup.button.callback('🔙 Go Back', 'rpt_back_home')]])
+      });
     } catch (err) {
       return ctx.reply('⚠️ Error generating financial summary: ' + err.message, getMainKeyboard(profile));
     }
@@ -2158,7 +2173,8 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
         Markup.button.callback('⚙️ Pending Requests', 'admin_mgr_pending')
       ],
       [
-        Markup.button.callback('🔄 Refresh Dashboard', 'admin_mgr_refresh')
+        Markup.button.callback('🔄 Refresh Dashboard', 'admin_mgr_refresh'),
+        Markup.button.callback('🔙 Go Back', ctx.callbackQuery ? 'admin_panel_home' : 'rpt_back_home')
       ]
     ];
 
@@ -2667,6 +2683,9 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
     rows.push([
       Markup.button.callback('🧾 Member / Group Reports (Admin)', 'stmt_admin_members')
     ]);
+    rows.push([
+      Markup.button.callback('🔙 Go Back', 'rpt_back_home')
+    ]);
 
     const roleLabel = profile.isSuperAdmin ? 'SUPER ADMIN' : 'ADMIN';
     const text =
@@ -2677,6 +2696,10 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
   };
 
   bot.hears(['⚙️ Admin Panel', 'Admin Panel'], handleAdminPanel);
+  bot.action('admin_panel_home', async (ctx) => {
+    ackCb(ctx);
+    return handleAdminPanel(ctx);
+  });
 
   bot.action('admin_panel_post', async (ctx) => {
     const profile = await getTelegramProfile(ctx);
@@ -2729,6 +2752,97 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
     });
   });
 
+  // Inline callbacks for 🧾 Report 2-Step Menu (Format First -> Timeframe -> File + Working Go Back)
+  bot.action(/^rpt_fmt_(pdf|csv)_([^_]+)_(.+)$/, async (ctx) => {
+    const [, format, targetKey, backTarget] = ctx.match;
+    ackCb(ctx);
+    const { profile, bound } = await resolveBoundForCtx(ctx);
+    await memberFeatures.handleReportTimeframeMenu(ctx, {
+      db,
+      bound,
+      profile,
+      format,
+      targetKey,
+      backTarget,
+      isEdit: true
+    });
+  });
+
+  bot.action(/^rpt_step1_([^_]+)_(.+)$/, async (ctx) => {
+    const [, targetKey, backTarget] = ctx.match;
+    ackCb(ctx);
+    const { profile, bound } = await resolveBoundForCtx(ctx);
+    let targetLabel = null;
+    if (targetKey === 'group') {
+      targetLabel = 'All Friends (Group)';
+    } else if (bound?.member && String(targetKey) !== String(bound.member.id) && profile?.isAdmin) {
+      try {
+        const mRow = await db.prepare('SELECT name FROM savings_members WHERE id = ?').get(targetKey);
+        if (mRow?.name) targetLabel = mRow.name;
+      } catch (e) { }
+    }
+    await memberFeatures.handleReportMenu(ctx, {
+      db,
+      bound,
+      profile,
+      targetMemberId: targetKey,
+      targetLabel,
+      backTarget,
+      isEdit: true
+    });
+  });
+
+  bot.action('rpt_back_home', async (ctx) => {
+    ackCb(ctx, 'Returned to Main Menu');
+    const profile = await getTelegramProfile(ctx);
+    try {
+      await ctx.editMessageText('🏠 <b>Returned to Main Menu.</b>', { parse_mode: 'HTML' });
+    } catch (e) { }
+    await ctx.reply(
+      '🏠 <b>Main Menu</b>\nTap a menu button below anytime.',
+      { parse_mode: 'HTML', ...getMainKeyboard(profile) }
+    ).catch(() => { });
+  });
+
+  const renderAdminStatementPicker = async (ctx, fmt = null) => {
+    const { profile, bound } = await resolveBoundForCtx(ctx);
+    if (!profile?.isAdmin) {
+      return ackCb(ctx, '⛔ Admins only: you can only download your own statement.', { show_alert: true });
+    }
+    ackCb(ctx);
+    const members = await weeklyTracker.getActiveSavingsMembers(db);
+    const buttons = members.map(m => [
+      Markup.button.callback(
+        `👤 ${m.name}`,
+        fmt ? `rpt_fmt_${fmt}_${m.id}_adm_pick_${fmt}` : `rpt_step1_${m.id}_adm_pick`
+      )
+    ]);
+    buttons.push([
+      Markup.button.callback(
+        '👥 All Friends (Group)',
+        fmt ? `rpt_fmt_${fmt}_group_adm_pick_${fmt}` : 'rpt_step1_group_adm_pick'
+      )
+    ]);
+    const selfKey = bound?.member ? String(bound.member.id) : 'group';
+    buttons.push([
+      Markup.button.callback(
+        '🔙 Go Back',
+        fmt ? `rpt_fmt_${fmt}_${selfKey}_home` : 'admin_panel_home'
+      )
+    ]);
+
+    return respondWithCard(
+      ctx,
+      `👥 <b>Admin Statement Picker</b>\nSelect any single member or full group statement:`,
+      Markup.inlineKeyboard(buttons)
+    );
+  };
+
+  bot.action(/^rpt_back_adm_pick(?:_(pdf|csv))?$/, async (ctx) => {
+    const fmt = ctx.match[1] || null;
+    return renderAdminStatementPicker(ctx, fmt);
+  });
+
   // Inline callbacks for 🧾 Report (PDF Statement / CSV Export / Archived / Admin Scope)
   bot.action(/^stmt_(pdf|csv)_(month|year|full|cycle)_([^_]+)(?:_(\d+))?$/, async (ctx) => {
     const [, format, rangeType, reqMemberId, cycleId] = ctx.match;
@@ -2747,25 +2861,9 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
     });
   });
 
-  bot.action('stmt_admin_members', async (ctx) => {
-    const { profile } = await resolveBoundForCtx(ctx);
-    if (!profile?.isAdmin) {
-      return ackCb(ctx, '⛔ Admins only: you can only download your own statement.', { show_alert: true });
-    }
-    ackCb(ctx);
-    const members = await weeklyTracker.getActiveSavingsMembers(db);
-    const buttons = members.map(m => [
-      Markup.button.callback(`📄 ${m.name} (Full PDF)`, `stmt_pdf_full_${m.id}`),
-      Markup.button.callback(`📊 CSV`, `stmt_csv_full_${m.id}`)
-    ]);
-    buttons.push([
-      Markup.button.callback('📄 Group Combined (Full PDF)', 'stmt_pdf_full_group'),
-      Markup.button.callback('📊 Group CSV', 'stmt_csv_full_group')
-    ]);
-    return ctx.reply(
-      `👥 <b>Admin Statement Picker</b>\nSelect any single member or full group statement:`,
-      { parse_mode: 'HTML', ...Markup.inlineKeyboard(buttons) }
-    );
+  bot.action(/^stmt_admin_members(?:_(pdf|csv))?$/, async (ctx) => {
+    const fmt = ctx.match[1] || null;
+    return renderAdminStatementPicker(ctx, fmt);
   });
 
   // Menu command: /menu or /keyboard

@@ -376,25 +376,89 @@ async function handleMyAccount(ctx, { db, bound, keyboard }) {
 }
 
 /**
- * 🧾 Report: Unified inline menu for PDF statements (This Month / This Year / Full History / Archived) & CSV Export
+ * 🧾 Report (STEP 1 — Format First): ONLY [ 📄 PDF ] [ 📊 CSV ] + [ 🔙 Go Back ]
  */
-async function handleReportMenu(ctx, { db, bound, profile }) {
+async function handleReportMenu(ctx, {
+  db,
+  bound,
+  profile,
+  targetMemberId = null,
+  targetLabel = null,
+  backTarget = 'home',
+  isEdit = false
+}) {
   if (!(await enforceDmPrivacy(ctx))) return;
   if (!bound?.member) return promptBindFirst(ctx);
 
-  const selfId = bound.member.id;
+  const isAdmin = Boolean(profile?.isAdmin);
+  let targetKey = String(bound.member.id);
+  if (targetMemberId && isAdmin) {
+    targetKey = String(targetMemberId);
+  }
+
   const rows = [
     [
-      Markup.button.callback('📄 PDF Statement', `stmt_pdf_month_${selfId}`),
-      Markup.button.callback('📊 CSV Export', `stmt_csv_month_${selfId}`)
+      Markup.button.callback('📄 PDF', `rpt_fmt_pdf_${targetKey}_${backTarget}`),
+      Markup.button.callback('📊 CSV', `rpt_fmt_csv_${targetKey}_${backTarget}`)
     ],
     [
-      Markup.button.callback('📅 This Month (PDF)', `stmt_pdf_month_${selfId}`),
-      Markup.button.callback('📅 This Year (PDF)', `stmt_pdf_year_${selfId}`)
+      Markup.button.callback('🔙 Go Back', `rpt_back_${backTarget}`)
+    ]
+  ];
+
+  const scopeNote = targetLabel ? `\n\n👤 Scope: <b>${escapeHtml(targetLabel)}</b>` : '';
+  const text =
+    `🧾 <b>REPORT &amp; FINANCIAL STATEMENTS</b>\n\n` +
+    `Choose a format${scopeNote}`;
+
+  if (isEdit && ctx.callbackQuery) {
+    try {
+      await ctx.editMessageText(text, { parse_mode: 'HTML', ...Markup.inlineKeyboard(rows) });
+      return;
+    } catch (e) { }
+  }
+  return ctx.reply(text, { parse_mode: 'HTML', ...Markup.inlineKeyboard(rows) });
+}
+
+/**
+ * 🧾 Report (STEP 2 — Timeframe Selection, shown ONLY after format is chosen):
+ * [ 📅 Monthly Snapshot ]  [ 📈 Yearly Performance ]
+ * [ 🗂️ Complete Archive ]
+ * [ 🔙 Go Back ]
+ */
+async function handleReportTimeframeMenu(ctx, {
+  db,
+  bound,
+  profile,
+  format = 'pdf',
+  targetKey = null,
+  backTarget = 'home',
+  isEdit = true
+}) {
+  if (!(await enforceDmPrivacy(ctx))) return;
+  if (!bound?.member) return promptBindFirst(ctx);
+
+  const isAdmin = Boolean(profile?.isAdmin);
+  const fmt = format === 'csv' ? 'csv' : 'pdf';
+  const resolvedTarget = isAdmin && targetKey ? String(targetKey) : String(bound.member.id);
+
+  let targetName = bound.member.name;
+  if (resolvedTarget === 'group') {
+    targetName = 'All Friends (Group)';
+  } else if (resolvedTarget !== String(bound.member.id) && isAdmin) {
+    try {
+      const mRow = await db.prepare('SELECT name FROM savings_members WHERE id = ?').get(resolvedTarget);
+      if (mRow?.name) targetName = mRow.name;
+    } catch (e) { }
+  }
+
+  const rows = [
+    [
+      Markup.button.callback('📅 Monthly Snapshot', `stmt_${fmt}_month_${resolvedTarget}`),
+      Markup.button.callback('📈 Yearly Performance', `stmt_${fmt}_year_${resolvedTarget}`)
     ],
     [
-      Markup.button.callback('🗂️ Full History (PDF)', `stmt_pdf_full_${selfId}`),
-      Markup.button.callback('🗂️ Full History (CSV)', `stmt_csv_full_${selfId}`)
+      Markup.button.callback('🗂️ Complete Archive', `stmt_${fmt}_full_${resolvedTarget}`)
     ]
   ];
 
@@ -403,21 +467,31 @@ async function handleReportMenu(ctx, { db, bound, profile }) {
     for (const c of cycles) {
       const label = (c.cycle_name || `Cycle ${c.id}`).slice(0, 20);
       rows.push([
-        Markup.button.callback(`🗄️ ${label} (PDF)`, `stmt_pdf_cycle_${selfId}_${c.id}`),
-        Markup.button.callback(`🗄️ ${label} (CSV)`, `stmt_csv_cycle_${selfId}_${c.id}`)
+        Markup.button.callback(`🗄️ ${label} (${fmt.toUpperCase()})`, `stmt_${fmt}_cycle_${resolvedTarget}_${c.id}`)
       ]);
     }
   } catch (e) { }
 
-  if (profile?.isAdmin) {
-    rows.push([Markup.button.callback('👥 Select Member / Group (Admin)', 'stmt_admin_members')]);
+  if (isAdmin) {
+    rows.push([Markup.button.callback('👥 Select Member / Group (Admin)', `stmt_admin_members_${fmt}`)]);
   }
 
-  return ctx.reply(
+  rows.push([Markup.button.callback('🔙 Go Back', `rpt_step1_${resolvedTarget}_${backTarget}`)]);
+
+  const fmtLabel = fmt === 'csv' ? '📊 CSV' : '📄 PDF';
+  const text =
     `🧾 <b>REPORT &amp; FINANCIAL STATEMENTS</b>\n\n` +
-    `Choose a format or timeframe below to download your statement as a Telegram file attachment:`,
-    { parse_mode: 'HTML', ...Markup.inlineKeyboard(rows) }
-  );
+    `Format: <b>${fmtLabel}</b>\n` +
+    `Scope: <b>${escapeHtml(targetName)}</b>\n` +
+    `Choose a timeframe below:`;
+
+  if (isEdit && ctx.callbackQuery) {
+    try {
+      await ctx.editMessageText(text, { parse_mode: 'HTML', ...Markup.inlineKeyboard(rows) });
+      return;
+    } catch (e) { }
+  }
+  return ctx.reply(text, { parse_mode: 'HTML', ...Markup.inlineKeyboard(rows) });
 }
 
 /**
@@ -484,36 +558,32 @@ const handleMyProgressMenu = handleReportMenu;
 /**
  * Build interactive statement range submenu (DM-only).
  */
-async function buildStatementSubmenu({ db, isAdmin = false, selfMemberId }) {
+async function buildStatementSubmenu({ db, isAdmin = false, selfMemberId, format = 'pdf' }) {
+  const fmt = format === 'csv' ? 'csv' : 'pdf';
   const rows = [
     [
-      Markup.button.callback('📅 This Month (PDF)', `stmt_pdf_month_${selfMemberId}`),
-      Markup.button.callback('📆 This Year (PDF)', `stmt_pdf_year_${selfMemberId}`)
+      Markup.button.callback('📅 Monthly Snapshot', `stmt_${fmt}_month_${selfMemberId}`),
+      Markup.button.callback('📈 Yearly Performance', `stmt_${fmt}_year_${selfMemberId}`)
     ],
     [
-      Markup.button.callback('🗂️ Full History (PDF)', `stmt_pdf_full_${selfMemberId}`),
-      Markup.button.callback('⬇ CSV (This Month)', `stmt_csv_month_${selfMemberId}`)
-    ],
-    [
-      Markup.button.callback('⬇ CSV (This Year)', `stmt_csv_year_${selfMemberId}`),
-      Markup.button.callback('⬇ CSV (Full History)', `stmt_csv_full_${selfMemberId}`)
+      Markup.button.callback('🗂️ Complete Archive', `stmt_${fmt}_full_${selfMemberId}`)
     ]
   ];
 
   try {
-    const cycles = await db.prepare('SELECT id, cycle_name FROM savings_cycles ORDER BY created_at DESC LIMIT 3').all();
+    const cycles = await getCachedRecentCycles(db);
     for (const c of cycles) {
       const label = (c.cycle_name || `Cycle ${c.id}`).slice(0, 22);
       rows.push([
-        Markup.button.callback(`🗄️ Archived: ${label} (PDF)`, `stmt_pdf_cycle_${selfMemberId}_${c.id}`),
-        Markup.button.callback(`⬇ CSV`, `stmt_csv_cycle_${selfMemberId}_${c.id}`)
+        Markup.button.callback(`🗄️ Archived: ${label} (${fmt.toUpperCase()})`, `stmt_${fmt}_cycle_${selfMemberId}_${c.id}`)
       ]);
     }
   } catch (e) { }
 
   if (isAdmin) {
-    rows.push([Markup.button.callback('👥 Select Another Member (Admin)', 'stmt_admin_members')]);
+    rows.push([Markup.button.callback('👥 Select Member / Group (Admin)', `stmt_admin_members_${fmt}`)]);
   }
+  rows.push([Markup.button.callback('🔙 Go Back', `rpt_step1_${selfMemberId}_home`)]);
 
   return Markup.inlineKeyboard(rows);
 }
@@ -569,25 +639,39 @@ async function handleSendStatement(ctx, {
   });
 
   const isCsv = format === 'csv';
+  const fmtKey = isCsv ? 'csv' : 'pdf';
+  const effectiveTargetKey = effectiveMemberId === null ? 'group' : String(effectiveMemberId);
   const filename = isCsv ? csvFilename : pdfFilename;
   const buffer = isCsv ? csvBuffer : pdfBuffer;
   const archiveBadge = data.isArchived ? '🗄️ <b>ARCHIVED (READ-ONLY)</b>\n' : '';
   const emptyNote = !data.hasActivity ? '\nℹ️ <i>No activity in this period (zeros reported).</i>' : '';
 
   const caption =
-    `${isCsv ? '⬇' : '📄'} <b>${escapeHtml(data.scopeTitle)}</b>\n` +
+    `${isCsv ? '📊' : '📄'} <b>${escapeHtml(data.scopeTitle)}</b>\n` +
     archiveBadge +
     `🟢 Period Collected: <b>${statementGenerator.formatEtb(data.summary.total_collected)}</b>\n` +
     `🔴 Missed / Owed: <b>${statementGenerator.formatEtb(data.summary.missed_outstanding)}</b>\n` +
     `📅 Generated: ${data.generatedAt} (EAT)` +
     emptyNote;
 
-  await ctx.replyWithDocument({ source: buffer, filename }, { caption, parse_mode: 'HTML' });
+  await ctx.replyWithDocument(
+    { source: buffer, filename },
+    {
+      caption,
+      parse_mode: 'HTML',
+      ...Markup.inlineKeyboard([
+        [
+          Markup.button.callback('🔙 Go Back', `rpt_fmt_${fmtKey}_${effectiveTargetKey}_home`),
+          Markup.button.callback('🔄 Change Format', `rpt_step1_${effectiveTargetKey}_home`)
+        ]
+      ])
+    }
+  );
 
   if (showSubmenu) {
-    const submenu = await buildStatementSubmenu({ db, isAdmin, selfMemberId: bound.member.id });
+    const submenu = await buildStatementSubmenu({ db, isAdmin, selfMemberId: bound.member.id, format: fmtKey });
     await ctx.reply(
-      `📑 <b>Statement Range Options</b>\nChoose another timeframe, archived cycle, or Excel CSV download:`,
+      `📑 <b>Statement Range Options</b>\nChoose another timeframe, archived cycle, or download:`,
       { parse_mode: 'HTML', ...submenu }
     );
   }
@@ -633,6 +717,7 @@ module.exports = {
   handleMyAccount,
   handleMyProgressMenu,
   handleReportMenu,
+  handleReportTimeframeMenu,
   handleFriendsSavings,
   handleMyBalance,
   handleMyStatus,
