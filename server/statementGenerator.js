@@ -382,7 +382,7 @@ async function buildStatementData(db, {
 
     const paymentsOnly = relevantHistory
       .filter(h => h.type === 'payment')
-      .sort((a, b) => (a.created_at || '').localeCompare(b.created_at || ''));
+      .sort((a, b) => (weeklyTracker.toDateStr(a.created_at) || '').localeCompare(weeklyTracker.toDateStr(b.created_at) || '') || Number(a.id || 0) - Number(b.id || 0));
 
     const ledgerRows = [];
     let wkCounter = 1;
@@ -424,6 +424,12 @@ async function buildStatementData(db, {
     }
 
     ledgerRows.sort((a, b) => (a.date_iso || '').localeCompare(b.date_iso || '') || a.week_no - b.week_no);
+
+    let archRunningBal = 0;
+    for (const r of ledgerRows) {
+      archRunningBal += Number(r.paid || 0);
+      r.running_balance = archRunningBal;
+    }
 
     const totalClubCollected = snapHistory
       .filter(h => h.type === 'payment')
@@ -520,6 +526,8 @@ async function buildStatementData(db, {
       summary: {
         total_collected: targetMemberObj ? grandTotalPaid : totalClubCollected,
         club_total_collected: totalClubCollected,
+        opening_balance: 0,
+        closing_balance: archRunningBal,
         available_capital: availableCapital,
         invested_total: totalInvested,
         realized_profit: realizedProfit,
@@ -600,7 +608,7 @@ async function buildStatementData(db, {
         const ds = weeklyTracker.toDateStr(t.created_at);
         return baselineCutoff && ds && ds <= baselineCutoff;
       })
-      .sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)) || a.id - b.id);
+      .sort((a, b) => (weeklyTracker.toDateStr(a.created_at) || '').localeCompare(weeklyTracker.toDateStr(b.created_at) || '') || Number(a.id || 0) - Number(b.id || 0));
 
     const idxMap = new Map(allMemberBaseline.map((item, idx) => [item.id, idx + 1]));
 
@@ -672,6 +680,24 @@ async function buildStatementData(db, {
   }
 
   ledgerRows.sort((a, b) => (a.date_iso || '').localeCompare(b.date_iso || '') || a.week_no - b.week_no || a.member_name.localeCompare(b.member_name));
+
+  // Running balance: start from sum of payments strictly before bounds.startDate (0 for Complete Archive)
+  const openingBalance = bounds.startDate
+    ? allTxs
+        .filter(t => (!targetIds || targetIds.has(String(t.member_id))) && t.type === 'payment')
+        .filter(t => {
+          const ds = weeklyTracker.toDateStr(t.created_at);
+          return ds && ds < bounds.startDate;
+        })
+        .reduce((s, t) => s + parseFloat(t.amount || 0), 0)
+    : 0;
+
+  let runningBal = openingBalance;
+  for (const r of ledgerRows) {
+    runningBal += Number(r.paid || 0);
+    r.running_balance = runningBal;
+  }
+  const closingBalance = runningBal;
 
   // Investments ROI table filtered by range (Complete Archive includes all Active + Completed)
   const isStrictlyFuturePeriod = Boolean(bounds.startDate && bounds.startDate > nowParts.dateStr);
@@ -800,6 +826,8 @@ async function buildStatementData(db, {
     summary: {
       total_collected: hasActivity ? periodPaymentsTotal : 0,
       club_total_collected: clubTotalCollected,
+      opening_balance: openingBalance,
+      closing_balance: closingBalance,
       available_capital: clubAvailableCapital,
       invested_total: hasActivity ? periodInvested : 0,
       realized_profit: hasActivity ? periodRealizedProfit : 0,
@@ -1287,44 +1315,49 @@ function generateMonthlySnapshotPdf(data) {
   }
   c.setY(snapY - 12);
 
-  // Month Ledger Table (4-5 weeks of the month + Total row — capped safely to remain 1 page)
-  const availHeight = Math.max(80, c.getY() - 80);
+  // Month Ledger Table (with Running Balance in place of Status, Stored column, and auto-pagination if future rows exceed page)
+  const openBal = Number(data.summary.opening_balance || 0);
+  const closeBal = Number(data.summary.closing_balance ?? m.totalPaid);
+  const totalStoredAmt = data.ledgerRows.reduce((s, r) => s + Number(r.advance_balance || 0), 0);
   const rowH = data.ledgerRows.length > 10 ? 12.5 : 15;
-  const maxRowsFit = Math.max(5, Math.floor((availHeight - 40) / rowH));
-  const visibleRows = data.ledgerRows.slice(0, maxRowsFit);
+  const openBalLabel = openBal > 0 ? ` | Open Bal: ${formatEtb(openBal)}` : '';
 
   c.drawTable({
-    sectionTitle: `WEEKS OF THIS MONTH (${m.monthTag} · D/M/Y)`,
+    sectionTitle: `WEEKS OF THIS MONTH (${m.monthTag} | D/M/Y${openBalLabel})`,
     rowHeight: rowH,
-    fontSize: 7.5,
-    allowPagination: false,
+    fontSize: 7.4,
+    allowPagination: true,
     emptyText: 'No activity recorded for weeks in this month.',
     columns: [
-      { key: 'week_no', label: 'Wk #', width: 38, font: 'F1' },
-      { key: 'date', label: 'Date (D/M/Y)', width: 72, font: 'F1' },
-      { key: 'member_name', label: 'Member', width: 136, maxChars: 24, font: 'F1' },
-      { key: 'expected', label: 'Expected', width: 74, value: r => formatEtb(r.expected) },
-      { key: 'paid', label: 'Paid', width: 74, value: r => formatEtb(r.paid), rgb: [0.05, 0.48, 0.2] },
+      { key: 'week_no', label: 'Wk #', width: 36, font: 'F1' },
+      { key: 'date', label: 'Date (D/M/Y)', width: 68, font: 'F1' },
+      { key: 'member_name', label: 'Member', width: 128, maxChars: 23, font: 'F1' },
+      { key: 'expected', label: 'Expected', width: 72, value: r => formatEtb(r.expected) },
+      { key: 'paid', label: 'Paid', width: 72, value: r => formatEtb(r.paid), rgb: [0.05, 0.48, 0.2] },
       {
-        key: 'status', label: 'Status', width: 56, font: 'F2',
-        rgb: r => r.status === 'MISSED' ? [0.82, 0.14, 0.14] : (r.status === 'PAID' ? [0.05, 0.5, 0.2] : [0.75, 0.45, 0.05])
+        key: 'running_balance', label: 'Balance', width: 82, font: 'F2',
+        value: r => formatEtb(r.running_balance ?? 0),
+        rgb: [0.06, 0.14, 0.28]
       },
       {
-        key: 'extra', label: 'Owed / Adv', width: CONTENT_W - 450,
+        key: 'stored', label: 'Stored', width: CONTENT_W - 458,
         value: r => r.missed_debt > 0 ? `-${formatEtb(r.missed_debt)}` : (r.advance_balance > 0 ? `+${formatEtb(r.advance_balance)}` : '-'),
         rgb: r => r.missed_debt > 0 ? [0.82, 0.14, 0.14] : (r.advance_balance > 0 ? [0.05, 0.5, 0.2] : [0.45, 0.5, 0.58])
       }
     ],
-    rows: visibleRows,
+    rows: data.ledgerRows,
     totalsRow: {
       week_no: '-',
       date: 'MONTH TOTAL',
-      member_name: data.ledgerRows.length > visibleRows.length ? `${visibleRows.length}/${data.ledgerRows.length} rows` : `${data.ledgerRows.length} row(s)`,
+      member_name: `${data.ledgerRows.length} row(s)`,
       expected: formatEtb(m.totalExpected),
       paid: formatEtb(m.totalPaid),
-      status: m.totalMissed > 0 ? 'OWING' : 'CLEAR',
-      extra: m.totalMissed > 0 ? `-${formatEtb(m.totalMissed)}` : 'ETB 0.00',
-      _rgb: { status: m.totalMissed > 0 ? [0.82, 0.14, 0.14] : [0.05, 0.5, 0.2] }
+      running_balance: formatEtb(closeBal),
+      stored: m.totalMissed > 0 ? `-${formatEtb(m.totalMissed)}` : (totalStoredAmt > 0 ? `+${formatEtb(totalStoredAmt)}` : 'ETB 0.00'),
+      _rgb: {
+        running_balance: [0.04, 0.25, 0.12],
+        stored: m.totalMissed > 0 ? [0.82, 0.14, 0.14] : [0.05, 0.5, 0.2]
+      }
     }
   });
 
@@ -1681,30 +1714,33 @@ function generateCompleteArchivePdf(data) {
     c.subY(28);
   }
 
-  // SECTION V - COMPLETE WEEKLY CONTRIBUTION LEDGER (Paginated Table + GRAND TOTAL)
+  // SECTION V - COMPLETE WEEKLY CONTRIBUTION LEDGER (Paginated Table with Running Balance & Stored + GRAND TOTAL)
   const ledExpected = data.ledgerRows.reduce((s, r) => s + Number(r.expected || 0), 0);
   const ledPaid = data.ledgerRows.reduce((s, r) => s + Number(r.paid || 0), 0);
   const ledMissed = data.ledgerRows.reduce((s, r) => s + Number(r.missed_debt || 0), 0);
+  const ledStored = data.ledgerRows.reduce((s, r) => s + Number(r.advance_balance || 0), 0);
+  const ledClosingBal = Number(data.summary.closing_balance ?? ledPaid);
 
   c.startNewPage('F.R.I.E.N.D.S OFFICIAL FINANCIAL ARCHIVE', `Section V: Complete Weekly Contribution Ledger | Dates in D/M/Y`);
   c.drawTable({
     sectionTitle: `SECTION V - WEEKLY CONTRIBUTION LEDGER (${data.ledgerRows.length} ENTRIES)`,
     rowHeight: 15,
-    fontSize: 7.4,
+    fontSize: 7.3,
     allowPagination: true,
     emptyText: 'No weekly contribution activity in this archive.',
     columns: [
-      { key: 'week_no', label: 'Wk #', width: 38 },
-      { key: 'date', label: 'Date (D/M/Y)', width: 70 },
-      { key: 'member_name', label: 'Member', width: 136, maxChars: 24, font: 'F1' },
-      { key: 'expected', label: 'Expected', width: 74, value: r => formatEtb(r.expected) },
-      { key: 'paid', label: 'Paid', width: 74, value: r => formatEtb(r.paid), rgb: [0.05, 0.48, 0.2] },
+      { key: 'week_no', label: 'Wk #', width: 36 },
+      { key: 'date', label: 'Date (D/M/Y)', width: 68 },
+      { key: 'member_name', label: 'Member', width: 128, maxChars: 23, font: 'F1' },
+      { key: 'expected', label: 'Expected', width: 72, value: r => formatEtb(r.expected) },
+      { key: 'paid', label: 'Paid', width: 72, value: r => formatEtb(r.paid), rgb: [0.05, 0.48, 0.2] },
       {
-        key: 'status', label: 'Status', width: 56, font: 'F2',
-        rgb: r => r.status === 'MISSED' ? [0.82, 0.14, 0.14] : (r.status === 'PAID' ? [0.05, 0.5, 0.2] : [0.75, 0.45, 0.05])
+        key: 'running_balance', label: 'Balance', width: 82, font: 'F2',
+        value: r => formatEtb(r.running_balance ?? 0),
+        rgb: [0.06, 0.14, 0.28]
       },
       {
-        key: 'extra', label: 'Owed / Adv', width: CONTENT_W - 448,
+        key: 'stored', label: 'Stored', width: CONTENT_W - 458,
         value: r => r.missed_debt > 0 ? `-${formatEtb(r.missed_debt)}` : (r.advance_balance > 0 ? `+${formatEtb(r.advance_balance)}` : '-'),
         rgb: r => r.missed_debt > 0 ? [0.82, 0.14, 0.14] : (r.advance_balance > 0 ? [0.05, 0.5, 0.2] : [0.45, 0.5, 0.58])
       }
@@ -1716,9 +1752,12 @@ function generateCompleteArchivePdf(data) {
       member_name: data.scopeMember ? data.scopeMember.name : 'All Friends Combined',
       expected: formatEtb(ledExpected),
       paid: formatEtb(ledPaid),
-      status: ledMissed > 0 ? 'OWING' : 'VERIFIED',
-      extra: ledMissed > 0 ? `-${formatEtb(ledMissed)}` : 'ETB 0.00',
-      _rgb: { status: ledMissed > 0 ? [0.82, 0.14, 0.14] : [0.05, 0.48, 0.2] }
+      running_balance: formatEtb(ledClosingBal),
+      stored: ledMissed > 0 ? `-${formatEtb(ledMissed)}` : (ledStored > 0 ? `+${formatEtb(ledStored)}` : 'ETB 0.00'),
+      _rgb: {
+        running_balance: [0.04, 0.25, 0.12],
+        stored: ledMissed > 0 ? [0.82, 0.14, 0.14] : [0.05, 0.48, 0.2]
+      }
     } : null
   });
 
