@@ -1400,7 +1400,7 @@ const PrivateDashboard = ({ user, setUser }) => {
             alignItems: 'center', justifyContent: 'center', cursor: 'zoom-out' 
           }}
         >
-          <img src="/logo.png" alt="Logo Full" style={{ maxWidth: '90%', maxHeight: '90%', objectFit: 'contain' }} />
+          <img src="/logo.webp" alt="Logo Full" style={{ maxWidth: '90%', maxHeight: '90%', objectFit: 'contain' }} />
         </div>
       )}
 
@@ -1942,7 +1942,7 @@ const PrivateDashboard = ({ user, setUser }) => {
               {/* Header with Close button */}
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '2.5rem' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
-                  <img src="/logo.png" alt="Logo" style={{ width: '36px', height: '36px', objectFit: 'contain' }} />
+                  <img src="/logo.webp" alt="Logo" decoding="sync" fetchPriority="high" style={{ width: '36px', height: '36px', objectFit: 'contain' }} />
                   <span style={{ fontWeight: 800, fontSize: '1.1rem', letterSpacing: '1px', color: '#16a34a' }}>F.R.I.E.N.D.S</span>
                 </div>
                 <button onClick={() => setMobileMenuOpen(false)} style={{ background: '#f1f5f9', border: 'none', borderRadius: '50%', width: '36px', height: '36px', display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', color: '#64748b' }}>
@@ -2016,8 +2016,10 @@ const PrivateDashboard = ({ user, setUser }) => {
         <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', marginBottom: '2.5rem', paddingLeft: '0.5rem' }}>
           <div style={{ resize: 'both', overflow: 'hidden', width: '40px', height: '40px', minWidth: '20px', minHeight: '20px', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
             <img 
-              src="/logo.png" 
+              src="/logo.webp" 
               alt="Logo" 
+              decoding="sync"
+              fetchPriority="high"
               onClick={() => setShowLogoModal(true)}
               style={{ width: '100%', height: '100%', objectFit: 'contain', cursor: 'zoom-in' }} 
             />
@@ -2124,7 +2126,7 @@ const PrivateDashboard = ({ user, setUser }) => {
                 <Menu size={22} color="#1e293b" />
               </button>
               <div onClick={() => setActiveTab('logs')} style={{ display: 'flex', alignItems: 'center', gap: '0.55rem', cursor: 'pointer' }}>
-                <img src="/logo.png" alt="Friends Logo" className="mobile-brand-logo" style={{ width: '34px', height: '34px', objectFit: 'contain' }} />
+                <img src="/logo.webp" alt="Friends Logo" className="mobile-brand-logo" decoding="sync" fetchPriority="high" style={{ width: '34px', height: '34px', objectFit: 'contain' }} />
                 <div style={{ display: 'flex', flexDirection: 'column' }}>
                   <span className="mobile-brand-title" style={{ fontWeight: 900, fontSize: '1.2rem', letterSpacing: '1.5px', color: '#16a34a', fontFamily: "'Outfit', 'Inter', sans-serif" }}>
                     F.R.I.E.N.D.S
@@ -2213,9 +2215,11 @@ const PrivateDashboard = ({ user, setUser }) => {
               style={{ display: 'flex', alignItems: 'center', gap: '0.55rem', cursor: 'pointer' }}
             >
               <img 
-                src="/logo.png" 
+                src="/logo.webp" 
                 alt="Friends Logo" 
                 className="mobile-brand-logo"
+                decoding="sync"
+                fetchPriority="high"
                 style={{ width: '34px', height: '34px', objectFit: 'contain' }} 
               />
               <div style={{ display: 'flex', flexDirection: 'column' }}>
@@ -2526,7 +2530,7 @@ const PrivateDashboard = ({ user, setUser }) => {
                   height: '130px',
                   margin: '0.75rem 1rem 0',
                   borderRadius: '16px',
-                  backgroundImage: 'url("/chat-bg.jpg")',
+                  backgroundImage: 'url("/chat-bg.webp")',
                   backgroundSize: 'cover',
                   backgroundPosition: 'center',
                   position: 'relative',

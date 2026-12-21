@@ -82,7 +82,7 @@ const LoginPage = ({ setUser }) => {
             alignItems: 'center', justifyContent: 'center', cursor: 'zoom-out'
           }}
         >
-          <img src="/logo.png" alt="Logo Full" style={{ maxWidth: '90%', maxHeight: '90%', objectFit: 'contain' }} />
+          <img src="/logo.webp" alt="Logo Full" style={{ maxWidth: '90%', maxHeight: '90%', objectFit: 'contain' }} />
         </div>
       )}
       <div style={{ position: 'absolute', top: '2rem', left: '2rem' }}>
@@ -101,8 +101,10 @@ const LoginPage = ({ setUser }) => {
           <div style={{ marginBottom: '1.5rem', display: 'flex', justifyContent: 'center' }}>
             <div style={{ resize: 'both', overflow: 'hidden', width: '64px', height: '64px', minWidth: '32px', minHeight: '32px', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
               <img
-                src="/logo.png"
+                src="/logo.webp"
                 alt="Logo"
+                decoding="sync"
+                fetchPriority="high"
                 onClick={() => setShowLogoModal(true)}
                 style={{ width: '100%', height: '100%', objectFit: 'contain', cursor: 'zoom-in' }}
               />

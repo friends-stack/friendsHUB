@@ -270,7 +270,7 @@ const LandingPage = ({ user }) => {
       setGallery(data.length > 0 ? data : [
         {
           id: 1,
-          url: '/ethio_hero.png',
+          url: '/hero.webp',
           title: 'Digital Ethio Connection',
           caption: 'Bridging hearts through the power of advanced network technology across the nation.',
         },
@@ -309,7 +309,7 @@ const LandingPage = ({ user }) => {
             alignItems: 'center', justifyContent: 'center', cursor: 'zoom-out' 
           }}
         >
-          <img src="/logo.png" alt="Logo Full" style={{ maxWidth: '90%', maxHeight: '90%', objectFit: 'contain' }} />
+          <img src="/logo.webp" alt="Logo Full" style={{ maxWidth: '90%', maxHeight: '90%', objectFit: 'contain' }} />
         </div>
       )}
 
@@ -347,8 +347,10 @@ const LandingPage = ({ user }) => {
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', flexShrink: 0 }}>
             <div style={{ resize: 'both', overflow: 'hidden', width: '40px', height: '40px', minWidth: '20px', minHeight: '20px', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
               <img 
-                src="/logo.png" 
+                src="/logo.webp" 
                 alt="Logo" 
+                decoding="sync"
+                fetchPriority="high"
                 onClick={() => setShowLogoModal(true)}
                 style={{ width: '100%', height: '100%', objectFit: 'contain', cursor: 'zoom-in' }} 
               />

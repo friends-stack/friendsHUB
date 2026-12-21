@@ -3075,9 +3075,19 @@ app.post('/api/admin/users/cover-photo', checkAuth, async (req, res) => {
 
 
 
-// Serve compiled frontend assets in production
+// Serve compiled frontend assets in production with smart browser caching
 const distPath = path.join(__dirname, '../client/dist');
-app.use(express.static(distPath));
+app.use(express.static(distPath, {
+  setHeaders: (res, filePath) => {
+    if (filePath.endsWith(`${path.sep}index.html`) || filePath.endsWith('/index.html')) {
+      res.setHeader('Cache-Control', 'no-cache, must-revalidate');
+    } else if (filePath.includes(`${path.sep}assets${path.sep}`) || filePath.includes('/assets/')) {
+      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    } else if (/\.(webp|png|jpe?g|gif|svg|ico|woff2?)$/i.test(filePath)) {
+      res.setHeader('Cache-Control', 'public, max-age=604800, stale-while-revalidate=86400');
+    }
+  }
+}));
 
 // Wildcard route to serve React Router SPA frontend, ignoring API routes
 app.get(/.*/, (req, res, next) => {
@@ -3086,6 +3096,7 @@ app.get(/.*/, (req, res, next) => {
   }
   const indexPath = path.join(distPath, 'index.html');
   if (fs.existsSync(indexPath)) {
+    res.setHeader('Cache-Control', 'no-cache, must-revalidate');
     res.sendFile(indexPath);
   } else {
     console.error('❌ index.html not found at path:', indexPath);

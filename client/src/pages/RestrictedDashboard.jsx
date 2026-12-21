@@ -46,7 +46,7 @@ const RestrictedDashboard = ({ user }) => {
             alignItems: 'center', justifyContent: 'center', cursor: 'zoom-out' 
           }}
         >
-          <img src="/logo.png" alt="Logo Full" style={{ maxWidth: '90%', maxHeight: '90%', objectFit: 'contain' }} />
+          <img src="/logo.webp" alt="Logo Full" style={{ maxWidth: '90%', maxHeight: '90%', objectFit: 'contain' }} />
         </div>
       )}
       {/* Sidebar */}
@@ -61,8 +61,10 @@ const RestrictedDashboard = ({ user }) => {
         <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', marginBottom: '2.5rem', paddingLeft: '0.5rem' }}>
           <div style={{ resize: 'both', overflow: 'hidden', width: '36px', height: '36px', minWidth: '20px', minHeight: '20px', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
             <img 
-              src="/logo.png" 
+              src="/logo.webp" 
               alt="Logo" 
+              decoding="sync"
+              fetchPriority="high"
               onClick={() => setShowLogoModal(true)}
               style={{ width: '100%', height: '100%', objectFit: 'contain', cursor: 'zoom-in' }} 
             />
