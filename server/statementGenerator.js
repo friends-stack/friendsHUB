@@ -166,15 +166,17 @@ async function buildStatementData(db, {
 } = {}) {
   const nowParts = weeklyTracker.getAddisDateParts(now);
 
-  // Resolve club start date across all live & archived transactions
+  // Resolve club start date across all live & archived transactions in parallel
   let clubStartDate = CLUB_DEFAULT_START_DATE;
   try {
-    const minLive = await db.prepare("SELECT MIN(created_at) as d FROM savings_transactions WHERE type = 'payment'").get();
+    const [minLive, cyclesForMin] = await Promise.all([
+      db.prepare("SELECT MIN(created_at) as d FROM savings_transactions WHERE type = 'payment'").get(),
+      db.prepare('SELECT snapshot_data FROM savings_cycles ORDER BY created_at ASC').all()
+    ]);
     const minLiveDate = weeklyTracker.toDateStr(minLive?.d);
     if (minLiveDate && minLiveDate < clubStartDate) {
       clubStartDate = minLiveDate;
     }
-    const cyclesForMin = await db.prepare('SELECT snapshot_data FROM savings_cycles ORDER BY created_at ASC').all();
     for (const c of cyclesForMin) {
       if (!c.snapshot_data) continue;
       const snap = JSON.parse(c.snapshot_data);
@@ -360,22 +362,31 @@ async function buildStatementData(db, {
 
   // BRANCH B: Active Live Database Statement (Single Member or All)
   const bounds = getDateRangeBounds(rangeType, now, customStart, customEnd);
-  const trackingConfig = await weeklyTracker.getTrackingConfig(db, now);
-  const activeMembers = await weeklyTracker.getActiveSavingsMembers(db);
-  const allMemberRows = await db.prepare('SELECT id, name, status, created_at FROM savings_members').all();
+  const [trackingConfig, activeMembers, allMemberRows, allTxs, allWeekly, allInvestments] = await Promise.all([
+    weeklyTracker.getTrackingConfig(db, now),
+    weeklyTracker.getActiveSavingsMembers(db),
+    db.prepare('SELECT id, name, status, created_at FROM savings_members').all(),
+    db.prepare('SELECT id, member_id, member_name_snapshot, amount, type, due_date, notes, created_at FROM savings_transactions ORDER BY created_at ASC, id ASC').all(),
+    db.prepare('SELECT * FROM savings_weekly_records ORDER BY due_date ASC, member_id ASC').all(),
+    db.prepare("SELECT * FROM savings_investments WHERE status != 'archived' ORDER BY created_at ASC, id ASC").all()
+  ]);
   const liveMemberNameById = new Map(allMemberRows.map(m => [String(m.id), m.name]));
 
-  // Reconcile summaries read-only (do NOT auto-mark missed during a statement export)
+  // Reconcile summaries read-only in parallel (do NOT auto-mark missed during a statement export)
   const summariesByMemberId = new Map();
-  for (const m of activeMembers) {
-    const s = await weeklyTracker.reconcileMemberWeekly({
-      db,
-      member: m,
-      trackingConfig,
-      now,
-      createMissedTransactions: false
-    });
-    summariesByMemberId.set(String(m.id), s);
+  const reconciledList = await Promise.all(
+    activeMembers.map(m =>
+      weeklyTracker.reconcileMemberWeekly({
+        db,
+        member: m,
+        trackingConfig,
+        now,
+        createMissedTransactions: false
+      }).then(s => [String(m.id), s])
+    )
+  );
+  for (const [mIdStr, s] of reconciledList) {
+    summariesByMemberId.set(mIdStr, s);
   }
 
   let scopedMemberRecord = memberId
@@ -383,19 +394,6 @@ async function buildStatementData(db, {
     : null;
 
   const targetIds = scopedMemberRecord ? new Set([String(scopedMemberRecord.id)]) : null;
-
-  // Query all transactions without requiring live join (prefer member_name_snapshot)
-  const allTxs = await db.prepare(
-    'SELECT id, member_id, member_name_snapshot, amount, type, due_date, notes, created_at FROM savings_transactions ORDER BY created_at ASC, id ASC'
-  ).all();
-
-  const allWeekly = await db.prepare(
-    'SELECT * FROM savings_weekly_records ORDER BY due_date ASC, member_id ASC'
-  ).all();
-
-  const allInvestments = await db.prepare(
-    "SELECT * FROM savings_investments WHERE status != 'archived' ORDER BY created_at ASC, id ASC"
-  ).all();
 
   const clubAge = calculateAgeBreakdown(clubStartDate, nowParts.dateStr);
 

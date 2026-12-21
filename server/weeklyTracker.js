@@ -139,6 +139,13 @@ function isSaturdayClosed(satDateStr, nowParts, cutoffHour = CUTOFF_HOUR, cutoff
   return nowParts.minutesOfDay >= (cutoffHour * 60 + cutoffMinute);
 }
 
+const trackingConfigCache = new WeakMap();
+const TRACKING_CONFIG_TTL_MS = 30000;
+
+function invalidateTrackingConfigCache(db) {
+  if (db) trackingConfigCache.delete(db);
+}
+
 async function getSetting(db, key) {
   const row = await db.prepare('SELECT value FROM system_settings WHERE key = ?').get(key);
   return row ? row.value : null;
@@ -150,6 +157,7 @@ async function setSetting(db, key, value) {
     VALUES (?, ?)
     ON CONFLICT(key) DO UPDATE SET value = excluded.value
   `).run(key, value === null || value === undefined ? '' : String(value));
+  invalidateTrackingConfigCache(db);
 }
 
 async function ensureWeeklyTrackingSchema(db, { isPostgres = false, now = new Date() } = {}) {
@@ -216,6 +224,17 @@ async function ensureWeeklyTrackingSchema(db, { isPostgres = false, now = new Da
     try { await db.exec(sql); } catch (e) { }
   }
 
+  const indexStatements = [
+    'CREATE INDEX IF NOT EXISTS idx_savings_weekly_member_due ON savings_weekly_records (member_id, due_date)',
+    'CREATE INDEX IF NOT EXISTS idx_savings_tx_member_type ON savings_transactions (member_id, type)',
+    'CREATE INDEX IF NOT EXISTS idx_bot_access_tg_id ON bot_access (telegram_id)',
+    'CREATE INDEX IF NOT EXISTS idx_users_tg_id ON users (telegram_id)',
+    'CREATE INDEX IF NOT EXISTS idx_savings_members_tg_id ON savings_members (telegram_id)'
+  ];
+  for (const idxSql of indexStatements) {
+    try { await db.exec(idxSql); } catch (e) { }
+  }
+
   if (isPostgres) {
     try {
       await db.exec(`ALTER TABLE IF EXISTS savings_weekly_records ENABLE ROW LEVEL SECURITY`);
@@ -266,17 +285,32 @@ async function ensureWeeklyTrackingSchema(db, { isPostgres = false, now = new Da
   }
 }
 
-async function getTrackingConfig(db, now = new Date()) {
-  const nowParts = getAddisDateParts(now);
-  const startDate = (await getSetting(db, 'weekly_tracking_start_date')) || getNextOrSameSaturday(nowParts.dateStr);
-  const baselineCutoffDate = (await getSetting(db, 'weekly_baseline_cutoff_date')) || '';
-  const cfg = await db.prepare('SELECT weekly_amount FROM savings_config ORDER BY effective_date DESC, id DESC LIMIT 1').get();
+async function getTrackingConfig(db, now) {
+  const useCache = now === undefined || now === null;
+  if (useCache) {
+    const cached = trackingConfigCache.get(db);
+    if (cached && (Date.now() - cached.ts) < TRACKING_CONFIG_TTL_MS) {
+      return cached.value;
+    }
+  }
+  const nowParts = getAddisDateParts(now || new Date());
+  const [startSetting, baselineSetting, cfg] = await Promise.all([
+    getSetting(db, 'weekly_tracking_start_date'),
+    getSetting(db, 'weekly_baseline_cutoff_date'),
+    db.prepare('SELECT weekly_amount FROM savings_config ORDER BY effective_date DESC, id DESC LIMIT 1').get()
+  ]);
+  const startDate = startSetting || getNextOrSameSaturday(nowParts.dateStr);
+  const baselineCutoffDate = baselineSetting || '';
   const weeklyAmount = cfg && parseFloat(cfg.weekly_amount) > 0 ? parseFloat(cfg.weekly_amount) : 200;
-  return {
+  const result = {
     startSat: getNextOrSameSaturday(startDate),
     baselineCutoffDate,
     weeklyAmount
   };
+  if (useCache && db && typeof db === 'object') {
+    trackingConfigCache.set(db, { ts: Date.now(), value: result });
+  }
+  return result;
 }
 
 function computeWeekNumber(satDateStr, trackingConfig) {
@@ -328,8 +362,10 @@ async function resolveBoundMemberByTelegramId(db, tgId) {
   const strId = String(tgId).trim();
   if (!strId) return null;
 
-  let member = await db.prepare('SELECT * FROM savings_members WHERE telegram_id = ?').get(strId);
-  let user = await db.prepare('SELECT * FROM users WHERE telegram_id = ?').get(strId);
+  let [member, user] = await Promise.all([
+    db.prepare('SELECT * FROM savings_members WHERE telegram_id = ?').get(strId),
+    db.prepare('SELECT * FROM users WHERE telegram_id = ?').get(strId)
+  ]);
 
   if (!member && user) {
     member = await resolveMemberForUser(db, user);
@@ -347,8 +383,10 @@ async function resolveBoundMemberByTelegramId(db, tgId) {
  * Resolve which active members belong to savings (consistent with GET /api/savings/members).
  */
 async function getActiveSavingsMembers(db) {
-  const members = await db.prepare('SELECT * FROM savings_members ORDER BY name ASC').all();
-  const users = await db.prepare('SELECT id, nickname, full_name, email, role, status, telegram_id FROM users').all();
+  const [members, users] = await Promise.all([
+    db.prepare('SELECT * FROM savings_members ORDER BY name ASC').all(),
+    db.prepare('SELECT id, nickname, full_name, email, role, status, telegram_id FROM users').all()
+  ]);
   const active = [];
   for (const m of members) {
     if (m.status === 'deleted' || m.status === 'inactive') continue;
@@ -399,10 +437,11 @@ async function reconcileMemberWeekly({
     ? getSaturdaysBetween(memberStartSat, lastDueSat)
     : [];
 
-  // Load existing weekly records & transactions for this member
-  let weeklyRows = await db.prepare(
-    'SELECT * FROM savings_weekly_records WHERE member_id = ? ORDER BY due_date ASC'
-  ).all(member.id);
+  // Load existing weekly records & transactions for this member in parallel
+  let [weeklyRows, allTxs] = await Promise.all([
+    db.prepare('SELECT * FROM savings_weekly_records WHERE member_id = ? ORDER BY due_date ASC').all(member.id),
+    db.prepare('SELECT * FROM savings_transactions WHERE member_id = ? ORDER BY created_at ASC, id ASC').all(member.id)
+  ]);
 
   const existingByDate = new Map();
   for (const r of weeklyRows) {
@@ -410,8 +449,9 @@ async function reconcileMemberWeekly({
   }
 
   // Ensure every due/in-progress Saturday <= today has a weekly tracking record (starts 'pending')
-  for (const sat of dueSaturdays) {
-    if (!existingByDate.has(sat)) {
+  const missingSats = dueSaturdays.filter(sat => !existingByDate.has(sat));
+  if (missingSats.length > 0) {
+    for (const sat of missingSats) {
       const wkNo = computeWeekNumber(sat, trackingConfig);
       await db.prepare(`
         INSERT INTO savings_weekly_records (member_id, member_name_snapshot, week_no, due_date, expected_amount, paid_amount, status, week_status, manually_marked)
@@ -419,19 +459,18 @@ async function reconcileMemberWeekly({
         ON CONFLICT(member_id, due_date) DO NOTHING
       `).run(member.id, member.name, wkNo, sat, weeklyAmount);
     }
+    weeklyRows = await db.prepare(
+      'SELECT * FROM savings_weekly_records WHERE member_id = ? ORDER BY due_date ASC'
+    ).all(member.id);
+    for (const r of weeklyRows) {
+      existingByDate.set(r.due_date, r);
+    }
   }
-
-  weeklyRows = await db.prepare(
-    'SELECT * FROM savings_weekly_records WHERE member_id = ? ORDER BY due_date ASC'
-  ).all(member.id);
-
-  const allTxs = await db.prepare(
-    'SELECT * FROM savings_transactions WHERE member_id = ? ORDER BY created_at ASC, id ASC'
-  ).all(member.id);
 
   let baselinePaid = 0;
   let trackedPaidTotal = 0;
   let totalPaidAll = 0;
+  let earliestPaymentDate = null;
   const legacyMissedTxs = [];
   const linkedMissedTxIds = new Set(weeklyRows.map(r => r.missed_tx_id).filter(Boolean).map(Number));
 
@@ -440,6 +479,9 @@ async function reconcileMemberWeekly({
     const ds = toDateStr(tx.created_at);
     if (tx.type === 'payment') {
       totalPaidAll += amt;
+      if (ds && (!earliestPaymentDate || ds < earliestPaymentDate)) {
+        earliestPaymentDate = ds;
+      }
       if (baselineCutoffDate && ds && ds <= baselineCutoffDate) {
         baselinePaid += amt;
       } else {
@@ -671,6 +713,7 @@ async function reconcileMemberWeekly({
   return {
     member_id: member.id,
     total_paid: totalPaidAll,
+    earliest_payment_date: earliestPaymentDate,
     baseline_paid: baselinePaid,
     tracked_paid: trackedPaidTotal,
     weekly_rate: weeklyAmount,
@@ -1019,6 +1062,7 @@ module.exports = {
   resolveMemberForUser,
   resolveBoundMemberByTelegramId,
   ensureWeeklyTrackingSchema,
+  invalidateTrackingConfigCache,
   getTrackingConfig,
   getActiveSavingsMembers,
   reconcileMemberWeekly,

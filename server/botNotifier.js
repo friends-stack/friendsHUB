@@ -134,49 +134,70 @@ const getAdminRecipients = async (db) => {
  */
 const calculateFinancialTotals = async (db) => {
   try {
-    // 1. Total received payments
-    const payRow = await db.prepare(
-      "SELECT COALESCE(SUM(amount::numeric), 0) as total, COUNT(*) as count FROM savings_transactions WHERE type = 'payment'"
-    ).get();
-    const totalReceived = parseFloat(payRow?.total || 0);
-    const paymentsCount = parseInt(payRow?.count || 0, 10);
+    const [membersRows, txAggRows, weeklyAggRows, invRows] = await Promise.all([
+      db.prepare('SELECT id, name FROM savings_members ORDER BY id ASC').all().catch(() => []),
+      db.prepare(
+        'SELECT member_id, type, COALESCE(SUM(amount::numeric), 0) as total, COUNT(*) as count FROM savings_transactions GROUP BY member_id, type'
+      ).all().catch(() => []),
+      db.prepare(
+        "SELECT member_id, status, COALESCE(SUM(expected_amount::numeric - COALESCE(paid_amount::numeric, 0)), 0) as debt, COALESCE(SUM(expected_amount::numeric), 0) as exp FROM savings_weekly_records GROUP BY member_id, status"
+      ).all().catch(() => null),
+      db.prepare('SELECT allocated_amount, profit, projected_profit, status FROM savings_investments').all().catch(() => [])
+    ]);
 
-    // 2. Members and missed payments
-    let members = [];
-    try {
-      members = await db.prepare('SELECT id, name FROM savings_members ORDER BY id ASC').all();
-      if (!Array.isArray(members)) members = [];
-    } catch (e) {
-      members = [];
+    const members = Array.isArray(membersRows) ? membersRows : [];
+    const investments = Array.isArray(invRows) ? invRows : [];
+
+    let totalReceived = 0;
+    let paymentsCount = 0;
+    const paidByMember = new Map();
+    const fallbackExpByMember = new Map();
+
+    for (const r of (Array.isArray(txAggRows) ? txAggRows : [])) {
+      const mKey = String(r.member_id);
+      const amt = parseFloat(r.total || 0);
+      const cnt = parseInt(r.count || 0, 10);
+      if (r.type === 'payment') {
+        totalReceived += amt;
+        paymentsCount += cnt;
+        paidByMember.set(mKey, (paidByMember.get(mKey) || 0) + amt);
+      } else if (r.type === 'missed' || r.type === 'expected') {
+        fallbackExpByMember.set(mKey, (fallbackExpByMember.get(mKey) || 0) + amt);
+      }
+    }
+
+    const weeklyMissedByMember = new Map();
+    const hasWeeklyRows = Array.isArray(weeklyAggRows);
+    if (hasWeeklyRows) {
+      for (const w of weeklyAggRows) {
+        if (w.status === 'missed') {
+          const mKey = String(w.member_id);
+          weeklyMissedByMember.set(mKey, {
+            debt: Math.max(0, parseFloat(w.debt || 0)),
+            exp: parseFloat(w.exp || 0)
+          });
+        }
+      }
     }
 
     let totalOutstandingMissed = 0;
     const memberDebts = [];
 
     for (const m of members) {
-      const pRow = await db.prepare(
-        "SELECT COALESCE(SUM(amount::numeric), 0) as t FROM savings_transactions WHERE member_id = ? AND type = 'payment'"
-      ).get(m.id);
-      const paid = parseFloat(pRow?.t || 0);
-
+      const mKey = String(m.id);
+      const paid = paidByMember.get(mKey) || 0;
       let debt = 0;
       let expected = 0;
-      try {
-        const wRow = await db.prepare(
-          "SELECT COALESCE(SUM(expected_amount::numeric - COALESCE(paid_amount::numeric, 0)), 0) as debt, COALESCE(SUM(expected_amount::numeric), 0) as exp FROM savings_weekly_records WHERE member_id = ? AND status = 'missed'"
-        ).get(m.id);
-        debt = Math.max(0, parseFloat(wRow?.debt || 0));
-        expected = parseFloat(wRow?.exp || 0);
-      } catch (wErr) {
-        const expRow = await db.prepare(
-          "SELECT COALESCE(SUM(amount::numeric), 0) as t FROM savings_transactions WHERE member_id = ? AND type IN ('missed', 'expected')"
-        ).get(m.id);
-        expected = parseFloat(expRow?.t || 0);
+      if (hasWeeklyRows) {
+        const w = weeklyMissedByMember.get(mKey);
+        debt = w ? w.debt : 0;
+        expected = w ? w.exp : 0;
+      } else {
+        expected = fallbackExpByMember.get(mKey) || 0;
         debt = Math.max(0, expected - paid);
       }
 
       totalOutstandingMissed += debt;
-
       memberDebts.push({
         id: m.id,
         name: m.name,
@@ -184,15 +205,6 @@ const calculateFinancialTotals = async (db) => {
         expected,
         debt
       });
-    }
-
-    // 3. Investments calculation
-    let investments = [];
-    try {
-      investments = await db.prepare('SELECT * FROM savings_investments').all();
-      if (!Array.isArray(investments)) investments = [];
-    } catch (e) {
-      investments = [];
     }
 
     const moneyAtWork = investments

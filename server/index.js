@@ -33,8 +33,10 @@ if (PERMANENT_DATABASE_URL) {
       connectionString: PERMANENT_DATABASE_URL,
       ssl: { rejectUnauthorized: false },
       max: 15,
-      idleTimeoutMillis: 30000,
-      connectionTimeoutMillis: 10000
+      idleTimeoutMillis: 180000,
+      connectionTimeoutMillis: 10000,
+      keepAlive: true,
+      keepAliveInitialDelayMillis: 10000
     });
     pool.on('error', (err) => {
       console.warn('⚠️ Unexpected idle client error on PostgreSQL pool:', err.message);
@@ -1915,6 +1917,7 @@ app.post('/api/savings/config', checkAuth, checkSavingsManager, async (req, res)
   const maxRow = await db.prepare('SELECT MAX(week_number) as max_num FROM savings_config').get();
   const nextNum = (maxRow && maxRow.max_num) ? (parseInt(maxRow.max_num) + 1) : 1;
   await db.prepare('INSERT INTO savings_config (weekly_amount, week_number) VALUES (?, ?)').run(amount, nextNum);
+  weeklyTracker.invalidateTrackingConfigCache(db);
   res.json({ success: true, week_number: nextNum });
 });
 

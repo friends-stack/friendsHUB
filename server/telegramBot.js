@@ -76,6 +76,25 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
     return getMemberKeyboard();
   };
 
+  // Hot session cache per Telegram user ID (prevents 5-7 sequential DB roundtrips on every menu tap)
+  const PROFILE_CACHE_TTL_MS = 120000;
+  const tgProfileCache = new Map();
+  const tgBoundCache = new Map();
+
+  const invalidateTgCache = (tgId) => {
+    if (!tgId) return;
+    const key = String(tgId).trim();
+    tgProfileCache.delete(key);
+    tgBoundCache.delete(key);
+  };
+
+  // Acknowledge callback queries ONCE immediately (eliminates button loading spinner while work runs)
+  const ackCb = (ctx, text = undefined, extra = undefined) => {
+    if (!ctx?.callbackQuery || ctx._cbAnswered) return Promise.resolve();
+    ctx._cbAnswered = true;
+    return ctx.answerCbQuery(text, extra).catch(() => { });
+  };
+
   // Resolve user profile, role, and permissions, keeping username live & synced
   const getTelegramProfile = async (ctx) => {
     const tgId = ctx.from?.id?.toString();
@@ -86,18 +105,28 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
     const cleanUsername = rawUsername ? `@${rawUsername}` : '';
     const firstName = ctx.from?.first_name || '';
     const lastName = ctx.from?.last_name || '';
+    const metaKey = `${rawUsername}|${firstName}|${lastName}`;
 
-    // 1. Check or seed bot_access record
-    let access = await db.prepare('SELECT * FROM bot_access WHERE telegram_id = ?').get(tgId);
+    const cached = tgProfileCache.get(tgId);
+    if (cached && cached.metaKey === metaKey && (Date.now() - cached.ts) < PROFILE_CACHE_TTL_MS) {
+      return cached.profile;
+    }
+
+    // 1 & 2. Fetch bot_access and users in parallel (1 DB roundtrip instead of sequential reads)
+    let [access, user] = await Promise.all([
+      db.prepare('SELECT * FROM bot_access WHERE telegram_id = ?').get(tgId),
+      db.prepare('SELECT * FROM users WHERE telegram_id = ?').get(tgId)
+    ]);
+
     if (!access && rawUsername) {
       access = await db.prepare('SELECT * FROM bot_access WHERE LOWER(username) = LOWER(?)').get(rawUsername);
       if (access) {
-        await db.prepare('UPDATE bot_access SET telegram_id = ?, first_name = ?, last_name = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(
+        db.prepare('UPDATE bot_access SET telegram_id = ?, first_name = ?, last_name = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(
           tgId,
           firstName || access.first_name,
           lastName || access.last_name,
           access.id
-        );
+        ).catch(() => { });
         access.telegram_id = tgId;
       }
     }
@@ -112,86 +141,75 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
         );
         access = await db.prepare('SELECT * FROM bot_access WHERE telegram_id = ?').get(tgId);
       } else if (access.role !== 'super_admin') {
-        await db.prepare("UPDATE bot_access SET role = 'super_admin' WHERE telegram_id = ?").run(tgId);
+        db.prepare("UPDATE bot_access SET role = 'super_admin' WHERE telegram_id = ?").run(tgId).catch(() => { });
         access.role = 'super_admin';
       }
     }
 
-    // Always keep latest username, first_name, and last_name synchronized in bot_access
-    if (access) {
-      if (
-        (rawUsername && rawUsername !== access.username) ||
-        (firstName && firstName !== access.first_name) ||
-        (lastName && lastName !== access.last_name)
-      ) {
-        await db.prepare('UPDATE bot_access SET username = ?, first_name = ?, last_name = ?, updated_at = CURRENT_TIMESTAMP WHERE telegram_id = ?').run(
-          rawUsername || access.username,
-          firstName || access.first_name,
-          lastName || access.last_name,
-          tgId
-        );
-        access.username = rawUsername || access.username;
-        access.first_name = firstName || access.first_name;
-        access.last_name = lastName || access.last_name;
-      }
-    }
-
-    // 2. Check users table by telegram_id
-    let user = await db.prepare('SELECT * FROM users WHERE telegram_id = ?').get(tgId);
-
-    // Auto-link Super Admin in users table if needed
+    // Auto-link Super Admin or by username in users table if needed
     if (!user && isSuperAdminEnv) {
       user = await db.prepare('SELECT * FROM users WHERE role = ? ORDER BY id ASC LIMIT 1').get('super_admin');
       if (user) {
-        await db.prepare('UPDATE users SET telegram_id = ? WHERE id = ?').run(tgId, user.id);
+        db.prepare('UPDATE users SET telegram_id = ? WHERE id = ?').run(tgId, user.id).catch(() => { });
       }
-    }
-
-    // Fallback link by username if recorded on website
-    if (!user && rawUsername) {
+    } else if (!user && rawUsername) {
       user = await db.prepare('SELECT * FROM users WHERE LOWER(telegram_username) = LOWER(?) OR LOWER(telegram_username) = LOWER(?)').get(cleanUsername, rawUsername);
       if (user) {
-        await db.prepare('UPDATE users SET telegram_id = ? WHERE id = ?').run(tgId, user.id);
+        db.prepare('UPDATE users SET telegram_id = ? WHERE id = ?').run(tgId, user.id).catch(() => { });
       }
     }
 
-    // If user is linked, ensure users.telegram_username matches their latest live username
+    // Synchronize changed profile metadata in background without stalling menu replies
+    if (access && (
+      (rawUsername && rawUsername !== access.username) ||
+      (firstName && firstName !== access.first_name) ||
+      (lastName && lastName !== access.last_name)
+    )) {
+      db.prepare('UPDATE bot_access SET username = ?, first_name = ?, last_name = ?, updated_at = CURRENT_TIMESTAMP WHERE telegram_id = ?').run(
+        rawUsername || access.username,
+        firstName || access.first_name,
+        lastName || access.last_name,
+        tgId
+      ).catch(() => { });
+      access.username = rawUsername || access.username;
+      access.first_name = firstName || access.first_name;
+      access.last_name = lastName || access.last_name;
+    }
+
     if (user && cleanUsername && user.telegram_username !== cleanUsername) {
-      await db.prepare('UPDATE users SET telegram_username = ? WHERE id = ?').run(cleanUsername, user.id);
+      db.prepare('UPDATE users SET telegram_username = ? WHERE id = ?').run(cleanUsername, user.id).catch(() => { });
       user.telegram_username = cleanUsername;
     }
 
     // Keep bot_access synced when user is an admin/super_admin on the platform (and not explicitly rejected)
     if (user && access && access.role !== 'rejected') {
       if (user.role === 'super_admin' && access.role !== 'super_admin') {
-        await db.prepare("UPDATE bot_access SET role = 'super_admin' WHERE telegram_id = ?").run(tgId);
+        db.prepare("UPDATE bot_access SET role = 'super_admin' WHERE telegram_id = ?").run(tgId).catch(() => { });
         access.role = 'super_admin';
       } else if (user.role === 'admin' && access.role !== 'admin' && access.role !== 'super_admin') {
-        await db.prepare("UPDATE bot_access SET role = 'admin' WHERE telegram_id = ?").run(tgId);
+        db.prepare("UPDATE bot_access SET role = 'admin' WHERE telegram_id = ?").run(tgId).catch(() => { });
         access.role = 'admin';
       } else if (access.role === 'pending' && (user.created_by_admin === 1 || user.role === 'authorized')) {
-        await db.prepare("UPDATE bot_access SET role = 'user' WHERE telegram_id = ?").run(tgId);
+        db.prepare("UPDATE bot_access SET role = 'user' WHERE telegram_id = ?").run(tgId).catch(() => { });
         access.role = 'user';
       }
     }
 
-    // Link bot_access with user_id
     if (user && access && !access.user_id) {
-      await db.prepare('UPDATE bot_access SET user_id = ? WHERE telegram_id = ?').run(user.id, tgId);
+      db.prepare('UPDATE bot_access SET user_id = ? WHERE telegram_id = ?').run(user.id, tgId).catch(() => { });
       access.user_id = user.id;
     }
 
-    // Determine effective role
     let role = 'none';
     if (isSuperAdminEnv || user?.role === 'super_admin' || access?.role === 'super_admin') {
       role = 'super_admin';
     } else if (access) {
-      role = access.role; // 'admin', 'user', 'pending', 'rejected'
+      role = access.role;
     } else if (user) {
       role = user.role;
     }
 
-    return {
+    const profile = {
       tgId,
       access,
       user,
@@ -207,6 +225,9 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
       isPending: role === 'pending',
       isRejected: role === 'rejected'
     };
+
+    tgProfileCache.set(tgId, { profile, metaKey, ts: Date.now() });
+    return profile;
   };
 
   // Helper to publish chat text to database and broadcast to Socket.IO
@@ -508,6 +529,7 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
       try {
         await db.prepare("UPDATE users SET role = 'admin' WHERE telegram_id = ?").run(targetTgId);
       } catch (uErr) { }
+      invalidateTgCache(targetTgId);
 
       logAction(adminProfile.user?.id || null, 'TG_APPROVE_ADMIN', `Super Admin approved ${targetName} (${targetTgId}) as Admin`);
 
@@ -554,6 +576,7 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
       ).catch(console.error);
     } else if (decision === 'member') {
       await db.prepare("UPDATE bot_access SET role = 'user', updated_at = CURRENT_TIMESTAMP WHERE telegram_id = ?").run(targetTgId);
+      invalidateTgCache(targetTgId);
       logAction(adminProfile.user?.id || null, 'TG_APPROVE_MEMBER', `Super Admin approved ${targetName} (${targetTgId}) as Member`);
 
       await ctx.editMessageText(
@@ -585,6 +608,7 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
       }
     } else if (decision === 'reject') {
       await db.prepare("UPDATE bot_access SET role = 'rejected', updated_at = CURRENT_TIMESTAMP WHERE telegram_id = ?").run(targetTgId);
+      invalidateTgCache(targetTgId);
       logAction(adminProfile.user?.id || null, 'TG_REJECT_ACCESS', `Super Admin rejected ${targetName} (${targetTgId})`);
 
       await ctx.editMessageText(
@@ -806,11 +830,7 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
       )
       ${whereSql}
     `;
-    const countRes = await db.prepare(countSql).get(...params);
-    const total = Number(countRes?.total || 0);
-    const totalPages = Math.max(1, Math.ceil(total / pageSize));
-    const validPage = Math.min(Math.max(1, page), totalPages);
-    const offset = (validPage - 1) * pageSize;
+    const offset = (Math.max(1, page) - 1) * pageSize;
 
     const selectSql = `
       SELECT m.id, m.content, m.media_url, m.media_type, m.created_at, m.sender_id,
@@ -826,9 +846,22 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
       ORDER BY m.created_at ASC, m.id ASC
       LIMIT ? OFFSET ?
     `;
-    const items = await db.prepare(selectSql).all(...params, pageSize, offset);
 
-    return { items, total, page: validPage, totalPages, pageSize, offset };
+    // Run count and page query in parallel (1 roundtrip); only re-fetch if requested page exceeded clamped max
+    const [countRes, firstItems] = await Promise.all([
+      db.prepare(countSql).get(...params),
+      db.prepare(selectSql).all(...params, pageSize, offset)
+    ]);
+
+    const total = Number(countRes?.total || 0);
+    const totalPages = Math.max(1, Math.ceil(total / pageSize));
+    const validPage = Math.min(Math.max(1, page), totalPages);
+    const validOffset = (validPage - 1) * pageSize;
+    const items = (validOffset !== offset)
+      ? await db.prepare(selectSql).all(...params, pageSize, validOffset)
+      : firstItems;
+
+    return { items, total, page: validPage, totalPages, pageSize, offset: validOffset };
   };
 
   const renderMessageView = async (ctx, tgId, isEdit = false) => {
@@ -931,6 +964,7 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
     const keyboard = Markup.inlineKeyboard(buttons);
 
     if (isEdit && ctx.callbackQuery) {
+      ackCb(ctx);
       try {
         await ctx.editMessageText(text, { parse_mode: 'HTML', ...keyboard });
       } catch (err) {
@@ -938,9 +972,6 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
           await ctx.reply(text, { parse_mode: 'HTML', ...keyboard });
         }
       }
-      try {
-        await ctx.answerCbQuery();
-      } catch (e) { }
     } else {
       await ctx.reply(text, { parse_mode: 'HTML', ...keyboard });
     }
@@ -971,9 +1002,9 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
     ];
 
     if (ctx.callbackQuery) {
+      ackCb(ctx);
       try {
         await ctx.editMessageText(text, { parse_mode: 'HTML', ...Markup.inlineKeyboard(buttons) });
-        await ctx.answerCbQuery();
       } catch (e) {
         await ctx.reply(text, { parse_mode: 'HTML', ...Markup.inlineKeyboard(buttons) });
       }
@@ -985,9 +1016,10 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
   const handleViewMessages = async (ctx) => {
     const profile = await getTelegramProfile(ctx);
     if (!profile || !profile.isAdmin) {
-      if (ctx.callbackQuery) await ctx.answerCbQuery('⛔ Access Denied', { show_alert: true });
+      if (ctx.callbackQuery) return ackCb(ctx, '⛔ Access Denied', { show_alert: true });
       return ctx.reply('🔒 Access Denied: Only authorized Admins and Super Admins can access this feature.', getMainKeyboard(profile));
     }
+    ackCb(ctx);
     const tgId = ctx.from.id.toString();
     // Fresh launch: initialize with page 1
     msgViewerStates.set(tgId, { page: 1, startDate: null, endDate: null, dateLabel: null, query: null });
@@ -1015,7 +1047,8 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
   // Action callbacks for Message Viewer
   bot.action('msg_prev', async (ctx) => {
     const profile = await getTelegramProfile(ctx);
-    if (!profile || !profile.isAdmin) return ctx.answerCbQuery('⛔ Access Denied', { show_alert: true });
+    if (!profile || !profile.isAdmin) return ackCb(ctx, '⛔ Access Denied', { show_alert: true });
+    ackCb(ctx);
     const tgId = ctx.from.id.toString();
     const state = msgViewerStates.get(tgId) || { page: 1, startDate: null, endDate: null, dateLabel: null, query: null };
     state.page = Math.max(1, (state.page || 1) - 1);
@@ -1025,7 +1058,8 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
 
   bot.action('msg_next', async (ctx) => {
     const profile = await getTelegramProfile(ctx);
-    if (!profile || !profile.isAdmin) return ctx.answerCbQuery('⛔ Access Denied', { show_alert: true });
+    if (!profile || !profile.isAdmin) return ackCb(ctx, '⛔ Access Denied', { show_alert: true });
+    ackCb(ctx);
     const tgId = ctx.from.id.toString();
     const state = msgViewerStates.get(tgId) || { page: 1, startDate: null, endDate: null, dateLabel: null, query: null };
     state.page = (state.page || 1) + 1;
@@ -1035,7 +1069,8 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
 
   bot.action('msg_first', async (ctx) => {
     const profile = await getTelegramProfile(ctx);
-    if (!profile || !profile.isAdmin) return ctx.answerCbQuery('⛔ Access Denied', { show_alert: true });
+    if (!profile || !profile.isAdmin) return ackCb(ctx, '⛔ Access Denied', { show_alert: true });
+    ackCb(ctx);
     const tgId = ctx.from.id.toString();
     const state = msgViewerStates.get(tgId) || { page: 1 };
     state.page = 1;
@@ -1045,7 +1080,8 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
 
   bot.action('msg_last', async (ctx) => {
     const profile = await getTelegramProfile(ctx);
-    if (!profile || !profile.isAdmin) return ctx.answerCbQuery('⛔ Access Denied', { show_alert: true });
+    if (!profile || !profile.isAdmin) return ackCb(ctx, '⛔ Access Denied', { show_alert: true });
+    ackCb(ctx);
     const tgId = ctx.from.id.toString();
     const state = msgViewerStates.get(tgId) || { page: 1 };
     state.page = state.totalPages || 999999;
@@ -1055,7 +1091,8 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
 
   bot.action('msg_refresh', async (ctx) => {
     const profile = await getTelegramProfile(ctx);
-    if (!profile || !profile.isAdmin) return ctx.answerCbQuery('⛔ Access Denied', { show_alert: true });
+    if (!profile || !profile.isAdmin) return ackCb(ctx, '⛔ Access Denied', { show_alert: true });
+    ackCb(ctx);
     const tgId = ctx.from.id.toString();
     await renderMessageView(ctx, tgId, true);
   });
@@ -1300,14 +1337,14 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
   // Helper to respond to both text messages and callback queries
   const respondWithCard = async (ctx, htmlText, extraMarkup) => {
     if (ctx.callbackQuery) {
+      ackCb(ctx);
       try {
         await ctx.editMessageText(htmlText, { parse_mode: 'HTML', ...extraMarkup });
       } catch (err) {
-        await ctx.reply(htmlText, { parse_mode: 'HTML', ...extraMarkup });
+        if (!err.message?.includes('message is not modified')) {
+          await ctx.reply(htmlText, { parse_mode: 'HTML', ...extraMarkup });
+        }
       }
-      try {
-        await ctx.answerCbQuery('Username verified');
-      } catch (e) { }
     } else {
       await ctx.reply(htmlText, { parse_mode: 'HTML', ...extraMarkup });
     }
@@ -1319,21 +1356,21 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
 
   // Universal helper to retrieve all platform users and map their Telegram identity, ID, and Email
   const getDirectoryUsers = async () => {
-    // 1. Fetch from bot_access
-    const botUsers = await db.prepare(`
-      SELECT b.telegram_id, b.username, b.first_name, b.last_name, b.role as bot_role, b.user_id,
-             u.id as web_id, u.email, u.nickname, u.full_name, u.role as web_role, u.telegram_username, u.status
-      FROM bot_access b
-      LEFT JOIN users u ON (b.user_id = u.id OR (b.username != '' AND LOWER(REPLACE(u.telegram_username, '@', '')) = LOWER(b.username)))
-      WHERE (u.status != 'deleted' OR u.status IS NULL)
-    `).all();
-
-    // 2. Fetch from users table to catch any website users not yet in bot_access
-    const webUsers = await db.prepare(`
-      SELECT id as web_id, email, nickname, full_name, role as web_role, telegram_id, telegram_username, status
-      FROM users
-      WHERE (status != 'deleted' OR status IS NULL)
-    `).all();
+    // Fetch bot_access and users in parallel (1 roundtrip instead of 2)
+    const [botUsers, webUsers] = await Promise.all([
+      db.prepare(`
+        SELECT b.telegram_id, b.username, b.first_name, b.last_name, b.role as bot_role, b.user_id,
+               u.id as web_id, u.email, u.nickname, u.full_name, u.role as web_role, u.telegram_username, u.status
+        FROM bot_access b
+        LEFT JOIN users u ON (b.user_id = u.id OR (b.username != '' AND LOWER(REPLACE(u.telegram_username, '@', '')) = LOWER(b.username)))
+        WHERE (u.status != 'deleted' OR u.status IS NULL)
+      `).all(),
+      db.prepare(`
+        SELECT id as web_id, email, nickname, full_name, role as web_role, telegram_id, telegram_username, status
+        FROM users
+        WHERE (status != 'deleted' OR status IS NULL)
+      `).all()
+    ]);
 
     const directory = new Map();
 
@@ -1641,14 +1678,22 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
     const profile = await getTelegramProfile(ctx);
     if (!profile.isSuperAdmin) {
       if (ctx.callbackQuery) {
-        return ctx.answerCbQuery('⛔ Only Super Admin can access requests management.', { show_alert: true });
+        return ackCb(ctx, '⛔ Only Super Admin can access requests management.', { show_alert: true });
       }
       return ctx.reply('⛔ Access Denied: Only the Super Admin can review access requests.');
     }
+    ackCb(ctx);
 
-    const pendingCount = (await db.prepare("SELECT COUNT(*) as count FROM bot_access WHERE role = 'pending'").get())?.count || 0;
-    const accessedCount = (await db.prepare("SELECT COUNT(*) as count FROM bot_access WHERE role IN ('admin', 'user', 'super_admin')").get())?.count || 0;
-    const rejectedCount = (await db.prepare("SELECT COUNT(*) as count FROM bot_access WHERE role = 'rejected'").get())?.count || 0;
+    const roleCounts = await db.prepare('SELECT role, COUNT(*) as count FROM bot_access GROUP BY role').all();
+    let pendingCount = 0;
+    let accessedCount = 0;
+    let rejectedCount = 0;
+    for (const r of (Array.isArray(roleCounts) ? roleCounts : [])) {
+      const cnt = Number(r.count || 0);
+      if (r.role === 'pending') pendingCount += cnt;
+      else if (r.role === 'rejected') rejectedCount += cnt;
+      else if (['admin', 'user', 'super_admin'].includes(r.role)) accessedCount += cnt;
+    }
 
     const text =
       `⚙️ <b>REQUESTS & ACCESS MANAGEMENT</b>\n\n` +
@@ -1730,9 +1775,10 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
   const handleRequestsAccessed = async (ctx) => {
     const profile = await getTelegramProfile(ctx);
     if (!profile.isSuperAdmin) {
-      if (ctx.callbackQuery) return ctx.answerCbQuery('⛔ Super Admin only.', { show_alert: true });
+      if (ctx.callbackQuery) return ackCb(ctx, '⛔ Super Admin only.', { show_alert: true });
       return ctx.reply('⛔ Super Admin only.');
     }
+    ackCb(ctx);
 
     const all = await getDirectoryUsers();
     const accessed = all.filter(u => ['super_admin', 'admin', 'member'].includes(u.role));
@@ -1771,9 +1817,10 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
   const handleRequestsRejected = async (ctx) => {
     const profile = await getTelegramProfile(ctx);
     if (!profile.isSuperAdmin) {
-      if (ctx.callbackQuery) return ctx.answerCbQuery('⛔ Super Admin only.', { show_alert: true });
+      if (ctx.callbackQuery) return ackCb(ctx, '⛔ Super Admin only.', { show_alert: true });
       return ctx.reply('⛔ Super Admin only.');
     }
+    ackCb(ctx);
 
     const rejected = await db.prepare("SELECT * FROM bot_access WHERE role = 'rejected' ORDER BY updated_at DESC").all();
 
@@ -1858,8 +1905,10 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
   const handleFinancialSummary = async (ctx) => {
     const profile = await getTelegramProfile(ctx);
     if (!profile.isAdmin) {
+      if (ctx.callbackQuery) return ackCb(ctx, '⛔ Access Denied: Only Admins can view the full financial summary.', { show_alert: true });
       return ctx.reply('⛔ Access Denied: Only Admins can view the full financial summary.', getMainKeyboard(profile));
     }
+    ackCb(ctx);
     try {
       const totals = await botNotifier.calculateFinancialTotals(db);
       const text = botNotifier.formatFinancialSummaryText(totals);
@@ -1967,6 +2016,7 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
       }
       if (targetTgId) {
         await db.prepare('UPDATE users SET telegram_id = NULL WHERE telegram_id = ?').run(targetTgId);
+        invalidateTgCache(targetTgId);
       }
       if (user && user.role === 'admin') {
         await db.prepare("UPDATE users SET role = 'authorized' WHERE id = ?").run(user.id);
@@ -2011,6 +2061,7 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
       );
       targetTgId = tempTgId;
     }
+    if (targetTgId) invalidateTgCache(targetTgId);
 
     // Synchronize with users table if web user is linked
     if (user) {
@@ -2075,24 +2126,26 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
     const profile = await getTelegramProfile(ctx);
     if (!profile.isSuperAdmin) {
       if (ctx.callbackQuery) {
-        return ctx.answerCbQuery('⛔ Only Super Admin can manage admins and roles.', { show_alert: true });
+        return ackCb(ctx, '⛔ Only Super Admin can manage admins and roles.', { show_alert: true });
       }
       return ctx.reply('⛔ Access Denied: Only Super Admin can manage bot admins and member roles.');
     }
+    ackCb(ctx);
 
-    const admins = await db.prepare("SELECT * FROM bot_access WHERE role = 'admin' ORDER BY updated_at DESC").all();
-    const members = await db.prepare("SELECT COUNT(*) as count FROM bot_access WHERE role = 'user'").get();
-    const pending = await db.prepare("SELECT COUNT(*) as count FROM bot_access WHERE role = 'pending'").get();
-    const total = await db.prepare("SELECT COUNT(*) as count FROM bot_access").get();
+    const allBotRows = await db.prepare('SELECT telegram_id, first_name, last_name, username, role, updated_at FROM bot_access ORDER BY updated_at DESC').all();
+    const admins = allBotRows.filter(r => r.role === 'admin');
+    const membersCount = allBotRows.filter(r => r.role === 'user').length;
+    const pendingCount = allBotRows.filter(r => r.role === 'pending').length;
+    const totalCount = allBotRows.length;
 
     const text =
       `🛡️ <b>SUPER ADMIN - ADMIN & ROLE MANAGEMENT</b>\n\n` +
       `📊 <b>System Overview:</b>\n` +
       `• 👑 Super Admin: <b>1</b>\n` +
       `• 🛡️ Active Admins: <b>${admins.length}</b>\n` +
-      `• 👤 Approved Members: <b>${members?.count || 0}</b>\n` +
-      `• ⏳ Pending Requests: <b>${pending?.count || 0}</b>\n` +
-      `• 👥 Total Bot Records: <b>${total?.count || 0}</b>\n\n` +
+      `• 👤 Approved Members: <b>${membersCount}</b>\n` +
+      `• ⏳ Pending Requests: <b>${pendingCount}</b>\n` +
+      `• 👥 Total Bot Records: <b>${totalCount}</b>\n\n` +
       `Manage your administration team and bot member roles below:`;
 
     const buttons = [
@@ -2509,6 +2562,7 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
       await db.prepare("INSERT INTO bot_access (telegram_id, role, user_id) VALUES (?, ?, ?) ON CONFLICT(telegram_id) DO UPDATE SET role = ?, user_id = ?, updated_at = CURRENT_TIMESTAMP").run(
         tgId, user.role, user.id, user.role, user.id
       );
+      invalidateTgCache(tgId);
 
       const isAdmin = ['admin', 'super_admin'].includes(user.role);
       const isSuper = user.role === 'super_admin';
@@ -2535,6 +2589,7 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
     await db.prepare('UPDATE users SET telegram_id = NULL WHERE telegram_id = ?').run(tgId);
     await db.prepare('UPDATE savings_members SET telegram_id = NULL WHERE telegram_id = ?').run(tgId);
     await db.prepare("UPDATE bot_access SET user_id = NULL WHERE telegram_id = ?").run(tgId);
+    invalidateTgCache(tgId);
     ctx.reply('🔓 You have unlinked your Telegram account from the platform.');
   });
 
@@ -2542,11 +2597,22 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
   // MENU-DRIVEN MEMBER SELF-SERVICE, REPORTS & ADMIN PANEL
   // ==========================================
   const resolveBoundForCtx = async (ctx) => {
-    const profile = await getTelegramProfile(ctx);
     const tgId = ctx.from?.id?.toString();
-    const bound = tgId ? await weeklyTracker.resolveBoundMemberByTelegramId(db, tgId) : null;
+    const cachedBound = tgId ? tgBoundCache.get(tgId) : null;
+    const hasFreshBound = Boolean(cachedBound && (Date.now() - cachedBound.ts) < PROFILE_CACHE_TTL_MS);
+
+    const [profile, freshBound] = await Promise.all([
+      getTelegramProfile(ctx),
+      hasFreshBound
+        ? Promise.resolve(cachedBound.bound)
+        : (tgId ? weeklyTracker.resolveBoundMemberByTelegramId(db, tgId) : Promise.resolve(null))
+    ]);
+
+    if (tgId && !hasFreshBound) {
+      tgBoundCache.set(tgId, { bound: freshBound, ts: Date.now() });
+    }
     const keyboard = getMainKeyboard(profile);
-    return { profile, bound, keyboard };
+    return { profile, bound: freshBound, keyboard };
   };
 
   // 1. 📊 My Account (merges Balance + Status)
@@ -2615,25 +2681,27 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
   bot.action('admin_panel_post', async (ctx) => {
     const profile = await getTelegramProfile(ctx);
     if (!profile?.canPost) {
-      return ctx.answerCbQuery('⛔ Access Denied: Admins only.', { show_alert: true });
+      return ackCb(ctx, '⛔ Access Denied: Admins only.', { show_alert: true });
     }
+    ackCb(ctx);
     return handlePostMenu(ctx);
   });
 
   bot.action('admin_panel_messages', async (ctx) => {
     const profile = await getTelegramProfile(ctx);
     if (!profile?.isAdmin) {
-      return ctx.answerCbQuery('⛔ Access Denied: Admins only.', { show_alert: true });
+      return ackCb(ctx, '⛔ Access Denied: Admins only.', { show_alert: true });
     }
+    ackCb(ctx);
     return handleViewMessages(ctx);
   });
 
   bot.action('admin_panel_finance', async (ctx) => {
     const profile = await getTelegramProfile(ctx);
     if (!profile?.isAdmin) {
-      return ctx.answerCbQuery('⛔ Access Denied: Admins only.', { show_alert: true });
+      return ackCb(ctx, '⛔ Access Denied: Admins only.', { show_alert: true });
     }
-    await ctx.answerCbQuery().catch(() => { });
+    ackCb(ctx);
     return handleFinancialSummary(ctx);
   });
 
@@ -2646,10 +2714,8 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
   // Inline callbacks for 📈 My Progress -> PDF delivery
   bot.action(/^prog_(month|year|full|cycle)_([^_]+)(?:_(\d+))?$/, async (ctx) => {
     const [, rangeType, reqMemberId, cycleId] = ctx.match;
+    ackCb(ctx, 'Generating PDF...');
     const { profile, bound, keyboard } = await resolveBoundForCtx(ctx);
-    if (ctx.callbackQuery) {
-      await ctx.answerCbQuery('Generating PDF...').catch(() => { });
-    }
     await memberFeatures.handleSendStatement(ctx, {
       db,
       bound,
@@ -2666,10 +2732,8 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
   // Inline callbacks for 🧾 Report (PDF Statement / CSV Export / Archived / Admin Scope)
   bot.action(/^stmt_(pdf|csv)_(month|year|full|cycle)_([^_]+)(?:_(\d+))?$/, async (ctx) => {
     const [, format, rangeType, reqMemberId, cycleId] = ctx.match;
+    ackCb(ctx, `Generating ${format.toUpperCase()}...`);
     const { profile, bound, keyboard } = await resolveBoundForCtx(ctx);
-    if (ctx.callbackQuery) {
-      await ctx.answerCbQuery(`Generating ${format.toUpperCase()}...`).catch(() => { });
-    }
     await memberFeatures.handleSendStatement(ctx, {
       db,
       bound,
@@ -2686,9 +2750,9 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
   bot.action('stmt_admin_members', async (ctx) => {
     const { profile } = await resolveBoundForCtx(ctx);
     if (!profile?.isAdmin) {
-      return ctx.answerCbQuery('⛔ Admins only: you can only download your own statement.', { show_alert: true });
+      return ackCb(ctx, '⛔ Admins only: you can only download your own statement.', { show_alert: true });
     }
-    await ctx.answerCbQuery();
+    ackCb(ctx);
     const members = await weeklyTracker.getActiveSavingsMembers(db);
     const buttons = members.map(m => [
       Markup.button.callback(`📄 ${m.name} (Full PDF)`, `stmt_pdf_full_${m.id}`),
@@ -2733,7 +2797,10 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
 
     // Step 0: Check if message is a One-Time Profile Bind Code (works even before approval!)
     const bindAttempt = await memberFeatures.tryRedeemBindCode({ db, ctx, text, logAction });
-    if (bindAttempt.handled) return;
+    if (bindAttempt.handled) {
+      if (bindAttempt.bound && ctx.from?.id) invalidateTgCache(ctx.from.id);
+      return;
+    }
 
     const profile = await getTelegramProfile(ctx);
     const tgId = ctx.from.id.toString();

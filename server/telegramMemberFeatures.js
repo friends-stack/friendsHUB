@@ -11,6 +11,23 @@ const escapeHtml = (str) => {
 };
 
 const DASHBOARD_URL = 'https://friendshub-pewx.onrender.com/private';
+const CYCLES_CACHE_TTL_MS = 60000;
+const reportCyclesCache = new WeakMap();
+
+async function getCachedRecentCycles(db) {
+  if (db && typeof db === 'object') {
+    const cached = reportCyclesCache.get(db);
+    if (cached && (Date.now() - cached.ts) < CYCLES_CACHE_TTL_MS) {
+      return cached.cycles;
+    }
+  }
+  const cycles = await db.prepare('SELECT id, cycle_name FROM savings_cycles ORDER BY created_at DESC LIMIT 2').all().catch(() => []);
+  const clean = Array.isArray(cycles) ? cycles : [];
+  if (db && typeof db === 'object') {
+    reportCyclesCache.set(db, { ts: Date.now(), cycles: clean });
+  }
+  return clean;
+}
 
 /**
  * Persistent Reply Keyboard Architecture (General Menu Only — NO My Progress, NO duplicate/specific buttons).
@@ -258,27 +275,47 @@ async function handleMyAccount(ctx, { db, bound, keyboard }) {
   if (!bound?.member) return promptBindFirst(ctx);
 
   const trackingConfig = await weeklyTracker.getTrackingConfig(db);
-  const summary = await weeklyTracker.reconcileMemberWeekly({
-    db,
-    member: bound.member,
-    trackingConfig,
-    createMissedTransactions: false
-  });
+  const [summary, txCountRow, cycles] = await Promise.all([
+    weeklyTracker.reconcileMemberWeekly({
+      db,
+      member: bound.member,
+      trackingConfig,
+      createMissedTransactions: false
+    }),
+    db.prepare('SELECT COUNT(*) as cnt FROM savings_transactions').get(),
+    db.prepare('SELECT id, cycle_name, created_at, snapshot_data FROM savings_cycles ORDER BY created_at DESC').all().catch(() => [])
+  ]);
 
-  // Member since date: earliest historical transaction for this member or member.created_at
+  // Member since date: earliest historical transaction (already computed inside summary) or member.created_at
   let earliestDate = weeklyTracker.toDateStr(bound.member.created_at);
-  try {
-    const txMin = await db.prepare(
-      "SELECT MIN(created_at) as d FROM savings_transactions WHERE member_id = ? AND type = 'payment'"
-    ).get(bound.member.id);
-    const txMinStr = weeklyTracker.toDateStr(txMin?.d);
-    if (txMinStr && (!earliestDate || txMinStr < earliestDate)) {
-      earliestDate = txMinStr;
-    }
-  } catch (e) { }
+  if (summary.earliest_payment_date && (!earliestDate || summary.earliest_payment_date < earliestDate)) {
+    earliestDate = summary.earliest_payment_date;
+  }
+
+  let archivedPaid = 0;
+  for (const c of (Array.isArray(cycles) ? cycles : [])) {
+    if (!c.snapshot_data) continue;
+    try {
+      const snap = JSON.parse(c.snapshot_data);
+      const matched = (snap.members || []).find(
+        m => String(m.id) === String(bound.member.id) || (m.name || '').toLowerCase() === (bound.member.name || '').toLowerCase()
+      );
+      if (matched && Number(matched.total_paid) > 0) {
+        archivedPaid += Number(matched.total_paid);
+        continue;
+      }
+      archivedPaid += (snap.history || [])
+        .filter(h => h.type === 'payment' && (
+          String(h.member_id) === String(bound.member.id) ||
+          (h.member_name_snapshot || '').toLowerCase() === (bound.member.name || '').toLowerCase()
+        ))
+        .reduce((s, h) => s + parseFloat(h.amount || 0), 0);
+    } catch (e) { }
+  }
+  const activePaid = Number(summary.total_paid || 0);
+  const lifetimePaid = activePaid + archivedPaid;
 
   const memberAge = statementGenerator.calculateAgeBreakdown(earliestDate || statementGenerator.CLUB_DEFAULT_START_DATE);
-  const { activePaid, archivedPaid, lifetimePaid } = await computeMemberLifetimePaid(db, bound.member, summary.total_paid);
 
   const consecutiveMissed = countConsecutiveMissedWeeks(summary.weekly_records);
   const activityStatus = (bound.member.status === 'inactive' || consecutiveMissed >= 3) ? 'Inactive' : 'Active';
@@ -286,12 +323,11 @@ async function handleMyAccount(ctx, { db, bound, keyboard }) {
   const missedDatesValue = missedCount > 0 ? String(missedCount) : 'None';
 
   // Check if active pool is empty right after an archive reset -> surface archived cycle last week cleanly
-  const txCountRow = await db.prepare('SELECT COUNT(*) as cnt FROM savings_transactions').get();
   const hasActiveCycleData = Number(txCountRow?.cnt || 0) > 0 || (summary.weekly_records || []).length > 0;
 
   let weekSection = '';
-  if (!hasActiveCycleData) {
-    const lastCycle = await db.prepare('SELECT * FROM savings_cycles ORDER BY created_at DESC LIMIT 1').get();
+  if (!hasActiveCycleData && Array.isArray(cycles) && cycles.length > 0) {
+    const lastCycle = cycles[0];
     if (lastCycle?.snapshot_data) {
       let snap = {};
       try { snap = JSON.parse(lastCycle.snapshot_data); } catch (e) { }
@@ -363,7 +399,7 @@ async function handleReportMenu(ctx, { db, bound, profile }) {
   ];
 
   try {
-    const cycles = await db.prepare('SELECT id, cycle_name FROM savings_cycles ORDER BY created_at DESC LIMIT 2').all();
+    const cycles = await getCachedRecentCycles(db);
     for (const c of cycles) {
       const label = (c.cycle_name || `Cycle ${c.id}`).slice(0, 20);
       rows.push([
@@ -393,21 +429,48 @@ async function handleFriendsSavings(ctx, { db, bound, profile, keyboard }) {
     return promptBindFirst(ctx);
   }
 
-  const data = await statementGenerator.buildStatementData(db, {
-    memberId: null,
-    rangeType: 'full'
-  });
-  const activeMembers = await weeklyTracker.getActiveSavingsMembers(db);
-  const memberCount = activeMembers.length || data.memberBreakdown.length;
+  // Fast single-roundtrip parallel aggregates (avoids full statement + per-member reconciliation)
+  const [payAgg, invRows, activeMembers, cycleDates] = await Promise.all([
+    db.prepare("SELECT COALESCE(SUM(amount), 0) as collected, MIN(created_at) as min_date FROM savings_transactions WHERE type = 'payment'").get(),
+    db.prepare("SELECT allocated_amount, profit, projected_profit, status FROM savings_investments WHERE status != 'archived'").all().catch(() => []),
+    weeklyTracker.getActiveSavingsMembers(db),
+    db.prepare('SELECT snapshot_data FROM savings_cycles ORDER BY created_at ASC LIMIT 2').all().catch(() => [])
+  ]);
+
+  let clubStartDate = statementGenerator.CLUB_DEFAULT_START_DATE;
+  const minLiveStr = weeklyTracker.toDateStr(payAgg?.min_date);
+  if (minLiveStr && minLiveStr < clubStartDate) clubStartDate = minLiveStr;
+  for (const c of (Array.isArray(cycleDates) ? cycleDates : [])) {
+    if (!c.snapshot_data) continue;
+    try {
+      const snap = JSON.parse(c.snapshot_data);
+      for (const h of (snap.history || [])) {
+        const hd = weeklyTracker.toDateStr(h.created_at);
+        if (hd && hd < clubStartDate) clubStartDate = hd;
+      }
+    } catch (e) { }
+  }
+
+  const clubAge = statementGenerator.calculateAgeBreakdown(clubStartDate);
+  const totalCollected = parseFloat(payAgg?.collected || 0);
+  const investments = Array.isArray(invRows) ? invRows : [];
+  const moneyAtWork = investments
+    .filter(i => i.status === 'active')
+    .reduce((s, i) => s + parseFloat(i.allocated_amount || 0), 0);
+  const realizedProfit = investments
+    .filter(i => i.status === 'completed')
+    .reduce((s, i) => s + parseFloat(i.profit || i.projected_profit || 0), 0);
+  const availableCapital = Math.max(0, totalCollected + realizedProfit - moneyAtWork);
+  const memberCount = activeMembers.length;
 
   const text =
     `💰 <b>F.R.I.E.N.D.S OVERVIEW</b>\n\n` +
-    `📅 <b>Saving Started:</b> ${escapeHtml(data.clubStartDate)} (<i>${escapeHtml(data.clubAge.text)}</i>)\n` +
+    `📅 <b>Saving Started:</b> ${escapeHtml(clubStartDate)} (<i>${escapeHtml(clubAge.text)}</i>)\n` +
     `👥 <b>Active Members:</b> ${memberCount}\n` +
-    `🟢 <b>Total Saving:</b> ${formatCompactEtb(data.summary.club_total_collected)}\n` +
-    `🟡 <b>Available :</b> ${formatCompactEtb(data.summary.available_capital)}\n` +
-    `🔵 <b>Money at Work:</b> ${formatCompactEtb(data.summary.money_at_work)}\n` +
-    `📈 <b>Realized Profit:</b> ${formatCompactEtb(data.summary.realized_profit)}\n\n` +
+    `🟢 <b>Total Saving:</b> ${formatCompactEtb(totalCollected)}\n` +
+    `🟡 <b>Available :</b> ${formatCompactEtb(availableCapital)}\n` +
+    `🔵 <b>Money at Work:</b> ${formatCompactEtb(moneyAtWork)}\n` +
+    `📈 <b>Realized Profit:</b> ${formatCompactEtb(realizedProfit)}\n\n` +
     `<i>Keep Going F.R.I.E.N.D.S</i>`;
 
   return ctx.reply(text, { parse_mode: 'HTML', ...keyboard });
