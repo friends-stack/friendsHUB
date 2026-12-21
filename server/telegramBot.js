@@ -1697,23 +1697,20 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
     }
 
     const text =
-      `⚙️ <b>REQUESTS & ACCESS MANAGEMENT</b>\n\n` +
-      `Review user authorizations, pending applicants, and permission states:\n\n` +
-      `⏳ <b>Pending Requests (${pendingCount}):</b> Applicants awaiting approval\n` +
-      `✅ <b>Accessed / Approved (${accessedCount}):</b> Active users with bot access\n` +
-      `🚫 <b>Rejected / Revoked (${rejectedCount}):</b> Users whose access was denied\n\n` +
+      `⚙️ <b>REQUESTS &amp; ACCESS MANAGEMENT</b>\n\n\n` +
+      `⏳ <b>Pending Requests :</b> (${pendingCount})\n` +
+      `✅ <b>Accessed / Approved :</b> (${accessedCount})\n` +
+      `🚫 <b>Rejected / Revoked :</b> (${rejectedCount})\n` +
       `<i>Select an option below to manage:</i>`;
 
     const buttons = [
       [
-        Markup.button.callback(`⏳ Pending Requests (${pendingCount})`, 'req_menu_pending'),
-        Markup.button.callback(`✅ Accessed / Approved (${accessedCount})`, 'req_menu_accessed')
+        Markup.button.callback('⏳', 'req_menu_pending'),
+        Markup.button.callback('✅', 'req_menu_accessed'),
+        Markup.button.callback('🚫', 'req_menu_rejected')
       ],
       [
-        Markup.button.callback(`🚫 Rejected (${rejectedCount})`, 'req_menu_rejected'),
-        Markup.button.callback('🔄 Refresh', 'req_menu_refresh')
-      ],
-      [
+        Markup.button.callback('🔄 Refresh', 'req_menu_refresh'),
         Markup.button.callback('🔙 Go Back', ctx.callbackQuery ? 'admin_panel_home' : 'rpt_back_home')
       ]
     ];
