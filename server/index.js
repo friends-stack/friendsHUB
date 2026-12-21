@@ -692,6 +692,23 @@ const dbReadyPromise = (async () => {
     )
   `);
   await db.exec(`
+    CREATE TABLE IF NOT EXISTS shared_materials (
+      id BIGSERIAL PRIMARY KEY,
+      sender_id INTEGER,
+      sender_name TEXT,
+      sender_tg_id TEXT,
+      file_name TEXT NOT NULL,
+      original_name TEXT NOT NULL,
+      file_url TEXT NOT NULL,
+      mime_type TEXT,
+      media_type TEXT DEFAULT 'file',
+      caption TEXT,
+      size_bytes INTEGER DEFAULT 0,
+      scope TEXT DEFAULT 'bot',
+      created_at TIMESTAMP DEFAULT now()
+    )
+  `);
+  await db.exec(`
     CREATE TABLE IF NOT EXISTS roles (
       name TEXT PRIMARY KEY,
       permissions JSONB NOT NULL

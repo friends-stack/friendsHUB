@@ -36,16 +36,17 @@ async function getCachedRecentCycles(db) {
 function getMemberPersistentKeyboard() {
   return Markup.keyboard([
     ['📊 My Account', '🧾 Report'],
-    ['💰 Friends Savings', '🌐 Open Website'],
-    ['❓ Help']
+    ['💰 Friends Savings', '📁 Materials'],
+    ['🌐 Open Website', '❓ Help']
   ]).resize().persistent(false);
 }
 
 function getAdminPersistentKeyboard() {
   return Markup.keyboard([
     ['📊 My Account', '🧾 Report'],
-    ['💰 Friends Savings', '⚙️ Admin Panel'],
-    ['🌐 Open Website', '❓ Help']
+    ['💰 Friends Savings', '📁 Materials'],
+    ['⚙️ Admin Panel', '🌐 Open Website'],
+    ['❓ Help']
   ]).resize().persistent(false);
 }
 
@@ -688,6 +689,7 @@ async function handleMemberHelp(ctx, { isAdmin = false, keyboard }) {
     `• <b>📊 My Account</b> — Your total saved, stored balance, missed amount, active/inactive status &amp; weekly expectation\n` +
     `• <b>🧾 Report</b> — Inline options for This Month, This Year, Full History (PDF &amp; CSV)\n` +
     `• <b>💰 Friends Savings</b> — F.R.I.E.N.D.S overview, pool totals &amp; active members\n` +
+    `• <b>📁 Materials</b> — Browse &amp; download all shared PDFs, Word documents &amp; files\n` +
     `• <b>🌐 Open Website</b> — Direct browser links to launch FriendsHUB in Chrome\n` +
     `• <b>❓ Help</b> — Shows this guide and dashboard link` +
     (isAdmin

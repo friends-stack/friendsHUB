@@ -189,8 +189,45 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
     return `${(n / (1024 * 1024)).toFixed(2)} MB`;
   };
 
-  // Publish an uploaded document (PDF / Word / File) to Website Friends Chat + notify admins
-  const publishDocumentToChat = async (profile, ctx, docMeta, { suppressBotNotify = false } = {}) => {
+  // Record shared material into shared_materials table so every PDF, Word doc, and file is browsable in bot
+  const saveSharedMaterialRecord = async (profile, ctx, docMeta, scope = 'bot') => {
+    try {
+      const existing = await db.prepare('SELECT id FROM shared_materials WHERE file_url = ? LIMIT 1').get(docMeta.fileUrl).catch(() => null);
+      if (existing) return existing.id;
+
+      const senderName =
+        profile?.user?.full_name ||
+        profile?.user?.nickname ||
+        [ctx?.from?.first_name, ctx?.from?.last_name].filter(Boolean).join(' ') ||
+        profile?.user?.email ||
+        'Admin';
+
+      const res = await db.prepare(
+        `INSERT INTO shared_materials (
+          sender_id, sender_name, sender_tg_id, file_name, original_name, file_url, mime_type, media_type, caption, size_bytes, scope, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        profile?.user?.id || null,
+        senderName,
+        ctx?.from?.id ? String(ctx.from.id) : null,
+        docMeta.fileName,
+        docMeta.originalName,
+        docMeta.fileUrl,
+        docMeta.mimeType || 'application/octet-stream',
+        docMeta.mediaType || 'file',
+        docMeta.caption || '',
+        Number(docMeta.sizeBytes || 0),
+        scope,
+        new Date().toISOString()
+      );
+      return res?.lastInsertRowid || true;
+    } catch (e) {
+      return null;
+    }
+  };
+
+  // Publish an uploaded document (PDF / Word / File) to Website Friends Chat + notify admins (including sender)
+  const publishDocumentToChat = async (profile, ctx, docMeta, { suppressBotNotify = false, scope = 'chat' } = {}) => {
     const senderUser = profile.user || {
       id: 4,
       email: profile.isSuperAdmin ? 'ermiasgesgis@gmail.com' : 'admin@friends.local',
@@ -202,6 +239,8 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
     const result = await db.prepare(
       'INSERT INTO messages (sender_id, receiver_id, reply_to_id, content, media_url, media_type, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
     ).run(senderUser.id, null, null, contentText, docMeta.fileUrl, docMeta.mediaType || 'file', now);
+
+    await saveSharedMaterialRecord(profile, ctx, docMeta, scope);
 
     const broadcastMsg = {
       id: result.lastInsertRowid,
@@ -234,23 +273,23 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
         mediaType: docMeta.mediaType || 'file',
         receiverId: null,
         uploadsDir: UPLOADS_DIR,
-        via: 'Telegram',
-        excludeTgId: ctx.from?.id?.toString()
+        via: 'Telegram'
       }).catch(console.error);
     }
 
     return broadcastMsg;
   };
 
-  // Deliver a PDF / Word / Document directly via Telegram DM to approved bot members & admins
-  const shareDocumentViaTelegram = async (profile, ctx, docMeta) => {
-    const senderTgId = ctx.from?.id?.toString();
+  // Deliver a PDF / Word / Document directly via Telegram DM to all approved bot members & admins (including sender)
+  const shareDocumentViaTelegram = async (profile, ctx, docMeta, { scope = 'bot' } = {}) => {
     const senderName =
       profile.user?.full_name ||
       profile.user?.nickname ||
       [ctx.from?.first_name, ctx.from?.last_name].filter(Boolean).join(' ') ||
       profile.user?.email ||
       'Admin';
+
+    await saveSharedMaterialRecord(profile, ctx, docMeta, docMeta.scope || scope);
 
     const resolved = await botNotifier.resolveTelegramFileSource({
       db,
@@ -260,15 +299,21 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
     });
 
     const allRecipients = await botNotifier.getApprovedMemberRecipients(db);
-    const excludeSet = new Set([String(senderTgId).trim()]);
+    let targetRecipients = allRecipients;
     if (docMeta.alreadyNotifiedAdmins) {
-      const adminIds = await botNotifier.getAdminRecipients(db);
-      for (const aid of adminIds) excludeSet.add(String(aid).trim());
+      // Only skip admins who ALREADY received this file during awaiting_chat_post -> notifyNewChat
+      const adminIds = new Set((await botNotifier.getAdminRecipients(db)).map((id) => String(id).trim()));
+      targetRecipients = allRecipients.filter((id) => !adminIds.has(String(id).trim()));
     }
-    const otherRecipients = allRecipients.filter((id) => !excludeSet.has(String(id).trim()));
 
-    if (otherRecipients.length === 0) {
-      return { deliveredCount: 0, failedCount: 0, noOtherRecipients: true };
+    if (targetRecipients.length === 0) {
+      return {
+        deliveredCount: 0,
+        failedCount: 0,
+        allAdminsAlreadyNotified: Boolean(docMeta.alreadyNotifiedAdmins),
+        noRecipients: !docMeta.alreadyNotifiedAdmins,
+        targetCount: 0
+      };
     }
 
     const headerLabel = docMeta.isPdf
@@ -290,7 +335,7 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
       docMeta.originalName,
       tgCaption,
       {},
-      otherRecipients
+      targetRecipients
     );
 
     logAction(
@@ -299,7 +344,7 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
       `Delivered ${docMeta.docLabel} "${docMeta.originalName}" via Telegram bot to ${res.deliveredCount} member(s)`
     );
 
-    return { ...res, noOtherRecipients: false, targetCount: otherRecipients.length };
+    return { ...res, noRecipients: false, targetCount: targetRecipients.length };
   };
 
   const invalidateTgCache = (tgId) => {
@@ -535,10 +580,13 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
     io.to('private').emit('receive_message', broadcastMsg);
 
     if (isAnonSystem) {
-      // Deliver full announcement directly via Telegram as System (no Super Admin / sender attribution anywhere)
+      // Deliver full announcement directly via Telegram as System to all members & admins including sender
       const tgAnnouncementHtml = `📢 <b>Official Announcement</b>\n\n${escapeHtml(text)}`;
       try {
-        const recipients = new Set(await botNotifier.getAdminRecipients(db));
+        const recipients = new Set([
+          ...(await botNotifier.getAdminRecipients(db)),
+          ...(await botNotifier.getApprovedMemberRecipients(db))
+        ]);
         try {
           const boundRows = await db.prepare("SELECT telegram_id FROM savings_members WHERE telegram_id IS NOT NULL AND (status IS NULL OR (status != 'deleted' AND status != 'inactive'))").all();
           for (const r of (boundRows || [])) {
@@ -547,10 +595,8 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
             }
           }
         } catch (e) { }
-        const selfTgId = ctx?.from?.id ? String(ctx.from.id) : null;
         await Promise.allSettled(
           Array.from(recipients)
-            .filter(chatId => chatId !== selfTgId)
             .map(chatId => bot.telegram.sendMessage(chatId, tgAnnouncementHtml, { parse_mode: 'HTML' }).catch(() => { }))
         );
       } catch (e) {
@@ -573,6 +619,17 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
         });
       } catch (e) { }
     } else {
+      // Deliver Admin announcement via Telegram to all approved members & admins including the sender himself
+      const senderLabel = senderUser.full_name || senderUser.nickname || senderUser.email || 'Admin';
+      const tgAdminAnnounceHtml = `📢 <b>OFFICIAL ANNOUNCEMENT</b>\n👤 <b>From:</b> ${escapeHtml(senderLabel)}\n\n${escapeHtml(text)}`;
+      try {
+        const recipients = await botNotifier.getApprovedMemberRecipients(db);
+        await Promise.allSettled(
+          recipients.map(chatId => bot.telegram.sendMessage(chatId, tgAdminAnnounceHtml, { parse_mode: 'HTML' }).catch(() => { }))
+        );
+      } catch (e) {
+        console.warn('Could not deliver Telegram admin announcement:', e.message);
+      }
       logAction(senderUser.id, 'TG_BROADCAST_ANNOUNCE', `Broadcasted announcement via Telegram: "${text.substring(0, 50)}"`);
     }
     return broadcastMsg;
@@ -2898,6 +2955,368 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
     await memberFeatures.handleFriendsSavings(ctx, { db, bound, profile, keyboard });
   });
 
+  // Shared Materials Space (PDF, Word & All Shared Files/Media inside Bot)
+  const sharedMaterialsStates = new Map(); // tgId -> { filter: 'all'|'pdf'|'word'|'other', page: 1, fromAdminPanel: false }
+
+  const classifyMaterialCategory = (item) => {
+    const name = String(item.original_name || item.file_url || '').toLowerCase();
+    const mime = String(item.mime_type || '').toLowerCase();
+    const mediaType = String(item.media_type || '').toLowerCase();
+    const ext = path.extname(name.split('?')[0]);
+
+    if (ext === '.pdf' || mime === 'application/pdf') {
+      return { category: 'pdf', icon: '📕', label: 'PDF' };
+    }
+    if (
+      ext === '.doc' ||
+      ext === '.docx' ||
+      mime === 'application/msword' ||
+      mime === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+    ) {
+      return { category: 'word', icon: '📘', label: ext === '.doc' ? 'Word (.doc)' : 'Word (.docx)' };
+    }
+    if (mediaType === 'image' || ['.jpg', '.jpeg', '.png', '.gif', '.webp'].includes(ext) || mime.startsWith('image/')) {
+      return { category: 'other', icon: '🖼️', label: 'Image', isImage: true };
+    }
+    if (mediaType === 'video' || ['.mp4', '.mov', '.webm'].includes(ext) || mime.startsWith('video/')) {
+      return { category: 'other', icon: '🎥', label: 'Video' };
+    }
+    if (mediaType === 'audio' || ['.mp3', '.wav', '.ogg', '.m4a'].includes(ext) || mime.startsWith('audio/')) {
+      return { category: 'other', icon: '🎵', label: 'Audio' };
+    }
+    if (['.xls', '.xlsx', '.csv'].includes(ext)) {
+      return { category: 'other', icon: '📊', label: 'Spreadsheet' };
+    }
+    return { category: 'other', icon: '📎', label: 'File' };
+  };
+
+  const fetchSharedMaterials = async (filterType = 'all') => {
+    const [smRows, msgRows] = await Promise.all([
+      db.prepare(
+        `SELECT id, sender_id, sender_name, file_name, original_name, file_url, mime_type, media_type, caption, size_bytes, scope, created_at
+         FROM shared_materials
+         ORDER BY created_at DESC, id DESC
+         LIMIT 200`
+      ).all().catch(() => []),
+      db.prepare(
+        `SELECT m.id, m.sender_id, m.content, m.media_url, m.media_type, m.created_at,
+                u.full_name, u.nickname, u.email
+         FROM messages m
+         LEFT JOIN users u ON (
+           m.sender_id = u.id
+           OR (m.sender_id = 4 AND (u.id = 1 OR u.email = 'ermiasgesgis@gmail.com'))
+           OR (m.sender_id = 5 AND (u.id = 12 OR u.email = 'teshomeneri8@gmail.com'))
+           OR (m.sender_id = 6 AND (u.id = 10 OR u.email = 'dirshageb@gmail.com'))
+         )
+         WHERE m.media_url IS NOT NULL AND TRIM(m.media_url) != '' AND m.receiver_id IS NULL
+         ORDER BY m.created_at DESC, m.id DESC
+         LIMIT 200`
+      ).all().catch(() => [])
+    ]);
+
+    const byUrl = new Map();
+    const combined = [];
+
+    for (const r of (Array.isArray(smRows) ? smRows : [])) {
+      if (!r?.file_url) continue;
+      const urlKey = String(r.file_url).split('?')[0];
+      if (byUrl.has(urlKey)) continue;
+      const orig = r.original_name || botNotifier.extractCleanFilename(r.file_url, 'document');
+      const item = {
+        sourceType: 'sm',
+        sourceId: r.id,
+        callbackKey: `mat_get_sm_${r.id}`,
+        original_name: orig,
+        file_url: r.file_url,
+        mime_type: r.mime_type || '',
+        media_type: r.media_type || 'file',
+        sender_name: r.sender_name || 'Member',
+        caption: r.caption || '',
+        size_bytes: Number(r.size_bytes || 0),
+        created_at: r.created_at
+      };
+      item.meta = classifyMaterialCategory(item);
+      byUrl.set(urlKey, item);
+      combined.push(item);
+    }
+
+    for (const m of (Array.isArray(msgRows) ? msgRows : [])) {
+      if (!m?.media_url) continue;
+      const urlKey = String(m.media_url).split('?')[0];
+      if (byUrl.has(urlKey)) continue;
+      const orig = botNotifier.extractCleanFilename(m.media_url, 'attachment');
+      const senderName =
+        m.full_name ||
+        m.nickname ||
+        (m.email ? m.email.split('@')[0] : null) ||
+        'Member';
+      const item = {
+        sourceType: 'msg',
+        sourceId: m.id,
+        callbackKey: `mat_get_msg_${m.id}`,
+        original_name: orig,
+        file_url: m.media_url,
+        mime_type: '',
+        media_type: m.media_type || 'file',
+        sender_name: senderName,
+        caption: m.content || '',
+        size_bytes: 0,
+        created_at: m.created_at
+      };
+      item.meta = classifyMaterialCategory(item);
+      byUrl.set(urlKey, item);
+      combined.push(item);
+    }
+
+    combined.sort((a, b) => new Date(b.created_at || 0) - new Date(a.created_at || 0));
+
+    const counts = {
+      all: combined.length,
+      pdf: combined.filter((i) => i.meta.category === 'pdf').length,
+      word: combined.filter((i) => i.meta.category === 'word').length,
+      other: combined.filter((i) => i.meta.category === 'other').length
+    };
+
+    const filtered = filterType === 'all'
+      ? combined
+      : combined.filter((i) => i.meta.category === filterType);
+
+    return { items: filtered, counts };
+  };
+
+  const renderSharedMaterialsView = async (ctx, { filter = null, page = null, fromAdminPanel = null, isEdit = false } = {}) => {
+    const profile = await getTelegramProfile(ctx);
+    if (!profile?.canView) {
+      if (ctx.callbackQuery) ackCb(ctx, '🔒 Please bind your account first', { show_alert: true });
+      return memberFeatures.promptBindFirst(ctx);
+    }
+
+    const tgId = ctx.from.id.toString();
+    const prev = sharedMaterialsStates.get(tgId) || { filter: 'all', page: 1, fromAdminPanel: false };
+    const state = {
+      filter: filter || prev.filter || 'all',
+      page: page || prev.page || 1,
+      fromAdminPanel: fromAdminPanel !== null ? fromAdminPanel : Boolean(prev.fromAdminPanel)
+    };
+    sharedMaterialsStates.set(tgId, state);
+
+    const { items, counts } = await fetchSharedMaterials(state.filter);
+    const pageSize = 5;
+    const totalPages = Math.max(1, Math.ceil(items.length / pageSize));
+    const currentPage = Math.min(Math.max(1, state.page), totalPages);
+    state.page = currentPage;
+
+    const slice = items.slice((currentPage - 1) * pageSize, currentPage * pageSize);
+    const filterTitleMap = {
+      all: `All Materials (${counts.all})`,
+      pdf: `PDF Documents (${counts.pdf})`,
+      word: `Word Documents (${counts.word})`,
+      other: `Other Files & Media (${counts.other})`
+    };
+
+    let text =
+      `📁 <b>SHARED MATERIALS SPACE</b>\n` +
+      `📚 <b>View:</b> ${filterTitleMap[state.filter] || filterTitleMap.all}\n` +
+      `📄 <b>Page:</b> ${currentPage} of ${totalPages}\n\n`;
+
+    if (slice.length === 0) {
+      text +=
+        `<i>No shared materials found in this category yet.</i>\n\n` +
+        (profile.canPost
+          ? `💡 Send a <b>PDF (.pdf)</b> or <b>Word (.doc, .docx)</b> file anytime in this chat to share it with the club.`
+          : `💡 Files shared by admins via Friends Chat or this bot will appear here automatically.`);
+    } else {
+      text += slice.map((item, idx) => {
+        const num = (currentPage - 1) * pageSize + idx + 1;
+        const sizeNote = item.size_bytes > 0 ? ` (${formatFileSize(item.size_bytes)})` : '';
+        const dateLabel = item.created_at
+          ? new Date(item.created_at).toLocaleDateString('en-US', {
+              timeZone: 'Africa/Addis_Ababa',
+              month: 'short',
+              day: 'numeric',
+              year: 'numeric'
+            })
+          : 'Recent';
+        const noteLine = item.caption ? `\n   📝 <i>"${escapeHtml(String(item.caption).slice(0, 70))}"</i>` : '';
+        return (
+          `${num}. ${item.meta.icon} <b>${escapeHtml(item.original_name)}</b>${sizeNote}\n` +
+          `   👤 ${escapeHtml(item.sender_name)} · 📅 ${dateLabel}${noteLine}`
+        );
+      }).join('\n\n');
+      text += `\n\n<i>Tap any button below to receive the file right here in Telegram:</i>`;
+    }
+
+    const filterSuffix = state.fromAdminPanel ? 'adm' : 'home';
+    const buttons = [
+      [
+        Markup.button.callback(`${state.filter === 'all' ? '✓ ' : ''}All (${counts.all})`, `mat_menu_all_${filterSuffix}`),
+        Markup.button.callback(`${state.filter === 'pdf' ? '✓ ' : ''}📕 PDF (${counts.pdf})`, `mat_menu_pdf_${filterSuffix}`),
+        Markup.button.callback(`${state.filter === 'word' ? '✓ ' : ''}📘 Word (${counts.word})`, `mat_menu_word_${filterSuffix}`),
+        Markup.button.callback(`${state.filter === 'other' ? '✓ ' : ''}🖼️ Media (${counts.other})`, `mat_menu_other_${filterSuffix}`)
+      ]
+    ];
+
+    for (let i = 0; i < slice.length; i++) {
+      const item = slice[i];
+      const num = (currentPage - 1) * pageSize + i + 1;
+      const shortName = item.original_name.length > 26 ? `${item.original_name.slice(0, 23)}...` : item.original_name;
+      buttons.push([
+        Markup.button.callback(`📥 ${num}. ${shortName}`, item.callbackKey)
+      ]);
+    }
+
+    if (totalPages > 1) {
+      const navRow = [];
+      if (currentPage > 1) navRow.push(Markup.button.callback('◀️ Previous', `mat_page_${currentPage - 1}`));
+      if (currentPage < totalPages) navRow.push(Markup.button.callback('Next ▶️', `mat_page_${currentPage + 1}`));
+      if (navRow.length > 0) buttons.push(navRow);
+    }
+
+    if (profile.canPost) {
+      buttons.push([Markup.button.callback('📤 Share New PDF / Word', 'menu_post_document')]);
+    }
+
+    buttons.push([
+      Markup.button.callback('🔄 Refresh', 'mat_refresh'),
+      Markup.button.callback('🔙 Go Back', state.fromAdminPanel ? 'admin_panel_home' : 'rpt_back_home')
+    ]);
+
+    const markup = Markup.inlineKeyboard(buttons);
+    if (isEdit && ctx.callbackQuery) {
+      return respondWithCard(ctx, text, markup);
+    }
+    return ctx.reply(text, { parse_mode: 'HTML', ...markup });
+  };
+
+  bot.hears(['📁 Materials', 'Materials', '📁 Shared Materials', 'Shared Materials', '📚 Shared Materials'], async (ctx) => {
+    return renderSharedMaterialsView(ctx, { filter: 'all', page: 1, fromAdminPanel: false, isEdit: false });
+  });
+
+  bot.action('mat_menu_home_adm', async (ctx) => {
+    ackCb(ctx);
+    return renderSharedMaterialsView(ctx, { filter: 'all', page: 1, fromAdminPanel: true, isEdit: true });
+  });
+
+  bot.action(/^mat_menu_(all|pdf|word|other)_(adm|home)$/, async (ctx) => {
+    const [, fType, origin] = ctx.match;
+    ackCb(ctx);
+    return renderSharedMaterialsView(ctx, {
+      filter: fType,
+      page: 1,
+      fromAdminPanel: origin === 'adm',
+      isEdit: true
+    });
+  });
+
+  bot.action(/^mat_page_(\d+)$/, async (ctx) => {
+    const pageNum = Number(ctx.match[1] || 1);
+    ackCb(ctx);
+    return renderSharedMaterialsView(ctx, { page: pageNum, isEdit: true });
+  });
+
+  bot.action('mat_refresh', async (ctx) => {
+    ackCb(ctx, 'Refreshing...');
+    return renderSharedMaterialsView(ctx, { isEdit: true });
+  });
+
+  bot.action(/^mat_get_(sm|msg)_(\d+)$/, async (ctx) => {
+    const [, srcType, srcId] = ctx.match;
+    const profile = await getTelegramProfile(ctx);
+    if (!profile?.canView) {
+      return ackCb(ctx, '🔒 Please bind your account first', { show_alert: true });
+    }
+    ackCb(ctx, 'Preparing document...');
+
+    try {
+      let item = null;
+      if (srcType === 'sm') {
+        const row = await db.prepare('SELECT * FROM shared_materials WHERE id = ?').get(srcId).catch(() => null);
+        if (row) {
+          item = {
+            original_name: row.original_name || botNotifier.extractCleanFilename(row.file_url, 'document'),
+            file_url: row.file_url,
+            mime_type: row.mime_type || '',
+            media_type: row.media_type || 'file',
+            sender_name: row.sender_name || 'Member',
+            caption: row.caption || '',
+            created_at: row.created_at
+          };
+        }
+      } else {
+        const msg = await db.prepare(
+          `SELECT m.*, u.full_name, u.nickname, u.email
+           FROM messages m
+           LEFT JOIN users u ON (
+             m.sender_id = u.id
+             OR (m.sender_id = 4 AND (u.id = 1 OR u.email = 'ermiasgesgis@gmail.com'))
+             OR (m.sender_id = 5 AND (u.id = 12 OR u.email = 'teshomeneri8@gmail.com'))
+             OR (m.sender_id = 6 AND (u.id = 10 OR u.email = 'dirshageb@gmail.com'))
+           )
+           WHERE m.id = ? AND m.media_url IS NOT NULL`
+        ).get(srcId).catch(() => null);
+
+        const requesterUserId = profile.user?.id ? Number(profile.user.id) : null;
+        if (msg && (msg.receiver_id === null || (requesterUserId && (Number(msg.sender_id) === requesterUserId || Number(msg.receiver_id) === requesterUserId)))) {
+          item = {
+            original_name: botNotifier.extractCleanFilename(msg.media_url, 'attachment'),
+            file_url: msg.media_url,
+            mime_type: '',
+            media_type: msg.media_type || 'file',
+            sender_name: msg.full_name || msg.nickname || (msg.email ? msg.email.split('@')[0] : 'Member'),
+            caption: msg.content || '',
+            created_at: msg.created_at
+          };
+        }
+      }
+
+      if (!item || !item.file_url) {
+        return ctx.reply('⚠️ Sorry, that shared material could not be found.');
+      }
+
+      const meta = classifyMaterialCategory(item);
+      const resolved = await botNotifier.resolveTelegramFileSource({
+        db,
+        mediaUrl: item.file_url,
+        uploadsDir: UPLOADS_DIR,
+        fallbackFilename: item.original_name
+      });
+
+      const dateLabel = item.created_at
+        ? new Date(item.created_at).toLocaleDateString('en-US', {
+            timeZone: 'Africa/Addis_Ababa',
+            month: 'short',
+            day: 'numeric',
+            year: 'numeric'
+          })
+        : 'Recent';
+
+      const docCaption =
+        `${meta.icon} <b>${escapeHtml(item.original_name)}</b>\n` +
+        `👤 <b>Shared by:</b> ${escapeHtml(item.sender_name)} · 📅 ${dateLabel}` +
+        (item.caption ? `\n📝 <b>Note:</b> "${escapeHtml(item.caption)}"` : '');
+
+      const tgFile = resolved?.source
+        ? { source: Buffer.from(resolved.source), filename: item.original_name }
+        : { url: resolved.url, filename: item.original_name };
+
+      const matState = sharedMaterialsStates.get(ctx.from.id.toString());
+      const extraMarkup = Markup.inlineKeyboard([
+        [Markup.button.callback('📁 Back to All Materials', matState?.fromAdminPanel ? 'mat_menu_home_adm' : 'mat_menu_all_home')]
+      ]);
+
+      if (meta.isImage) {
+        await ctx.replyWithPhoto(tgFile, { caption: docCaption, parse_mode: 'HTML', ...extraMarkup }).catch(async () => {
+          await ctx.replyWithDocument(tgFile, { caption: docCaption, parse_mode: 'HTML', ...extraMarkup });
+        });
+      } else {
+        await ctx.replyWithDocument(tgFile, { caption: docCaption, parse_mode: 'HTML', ...extraMarkup });
+      }
+    } catch (err) {
+      console.error('Failed to send shared material:', err);
+      await ctx.reply('❌ Could not deliver this file right now. Please try again.').catch(() => { });
+    }
+  });
+
   // 5. ⚙️ Admin Panel (admin-only inline hub — never exposed on member keyboard)
   const handleAdminPanel = async (ctx) => {
     const profile = await getTelegramProfile(ctx);
@@ -2921,6 +3340,7 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
       ]);
     }
     rows.push([
+      Markup.button.callback('📁 Shared Materials', 'mat_menu_home_adm'),
       Markup.button.callback('📊 Financial Review', 'admin_panel_finance')
     ]);
     rows.push([
@@ -3389,7 +3809,7 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
         reply_to_id: null,
         content: cleanCaption,
         media_url: fileUrl,
-        mediaType: 'image',
+        media_type: 'image',
         created_at: now
       };
 
@@ -3588,12 +4008,14 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
     }
 
     await ctx.answerCbQuery('Sending to bot members...');
-    const res = await shareDocumentViaTelegram(profile, ctx, docMeta);
+    const res = await shareDocumentViaTelegram(profile, ctx, docMeta, { scope: 'bot' });
     pendingDocuments.delete(tgId);
 
-    const statusLine = res.noOtherRecipients
-      ? '⚠️ <i>No other approved bot members/admins currently linked on Telegram.</i>'
-      : `👥 <b>Delivered to:</b> ${res.deliveredCount} member(s)${res.failedCount > 0 ? ` (${res.failedCount} failed)` : ''}`;
+    const statusLine = res.allAdminsAlreadyNotified
+      ? '👥 <i>Already delivered to all bound admins via Friends Chat alert!</i>'
+      : res.noRecipients
+        ? '⚠️ <i>No approved bot members/admins currently linked on Telegram.</i>'
+        : `👥 <b>Delivered to:</b> ${res.deliveredCount} member(s)${res.failedCount > 0 ? ` (${res.failedCount} failed)` : ''}`;
 
     await ctx.editMessageText(
       `✅ <b>Document Shared via Telegram Bot!</b>\n\n` +
@@ -3620,13 +4042,14 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
     }
 
     await ctx.answerCbQuery('Sharing everywhere...');
-    await publishDocumentToChat(profile, ctx, docMeta, { suppressBotNotify: true });
-    const res = await shareDocumentViaTelegram(profile, ctx, docMeta);
+    docMeta.scope = 'both';
+    await publishDocumentToChat(profile, ctx, docMeta, { suppressBotNotify: true, scope: 'both' });
+    const res = await shareDocumentViaTelegram(profile, ctx, docMeta, { scope: 'both' });
     pendingDocuments.delete(tgId);
 
     const fullUrl = `${WEBSITE_URL.replace(/\/$/, '')}${docMeta.fileUrl}`;
-    const memberLine = res.noOtherRecipients
-      ? '👥 <b>Telegram Members:</b> No other bound members yet'
+    const memberLine = res.noRecipients
+      ? '👥 <b>Telegram Members:</b> No approved bound members yet'
       : `👥 <b>Telegram Members:</b> Sent to ${res.deliveredCount} member(s)${res.failedCount > 0 ? ` (${res.failedCount} failed)` : ''}`;
 
     await ctx.editMessageText(

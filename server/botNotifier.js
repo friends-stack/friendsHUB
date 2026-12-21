@@ -416,6 +416,21 @@ const getApprovedMemberRecipients = async (db) => {
         }
       }
     }
+
+    try {
+      const boundMemberRows = await db.prepare(
+        "SELECT telegram_id FROM savings_members WHERE telegram_id IS NOT NULL AND (status IS NULL OR (status != 'deleted' AND status != 'inactive'))"
+      ).all();
+      if (Array.isArray(boundMemberRows)) {
+        for (const row of boundMemberRows) {
+          if (!row?.telegram_id) continue;
+          const tid = String(row.telegram_id).trim();
+          if (/^-?\d+$/.test(tid) && !blockedIds.has(tid)) {
+            recipientSet.add(tid);
+          }
+        }
+      }
+    } catch (smErr) { }
   } catch (err) {
     console.warn('⚠️ [botNotifier] Failed to load approved bot member recipients:', err.message);
   }
