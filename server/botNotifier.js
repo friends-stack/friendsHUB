@@ -384,6 +384,157 @@ const sendDocumentToAllAdmins = async (bot, db, docSource, filename, caption, ex
 };
 
 /**
+ * Fetch all approved bot recipients (Super Admin, Admins, and approved Members),
+ * excluding any user marked as rejected or pending.
+ */
+const getApprovedMemberRecipients = async (db) => {
+  const { allRecipients } = await getSeparatedRecipients(db);
+  const recipientSet = new Set(allRecipients);
+  const blockedIds = new Set();
+
+  try {
+    const rejectedRows = await db.prepare(
+      "SELECT telegram_id FROM bot_access WHERE role IN ('rejected', 'pending') AND telegram_id IS NOT NULL"
+    ).all();
+    if (Array.isArray(rejectedRows)) {
+      for (const row of rejectedRows) {
+        if (row?.telegram_id) blockedIds.add(String(row.telegram_id).trim());
+      }
+    }
+
+    const memberRows = await db.prepare(`
+      SELECT telegram_id FROM bot_access WHERE role IN ('super_admin', 'admin', 'user') AND telegram_id IS NOT NULL
+      UNION
+      SELECT telegram_id FROM users WHERE role IN ('super_admin', 'admin', 'authorized') AND telegram_id IS NOT NULL
+    `).all();
+    if (Array.isArray(memberRows)) {
+      for (const row of memberRows) {
+        if (!row?.telegram_id) continue;
+        const tid = String(row.telegram_id).trim();
+        if (/^-?\d+$/.test(tid) && !blockedIds.has(tid)) {
+          recipientSet.add(tid);
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('⚠️ [botNotifier] Failed to load approved bot member recipients:', err.message);
+  }
+
+  return Array.from(recipientSet);
+};
+
+/**
+ * Strip timestamp prefix (`1797...-`) so shared documents keep their original clean filename.
+ */
+const extractCleanFilename = (rawFilename, fallback = 'document') => {
+  const base = (rawFilename || fallback || 'document').split('/').pop().split('?')[0];
+  const hyphenIndex = base.indexOf('-');
+  if (hyphenIndex !== -1 && /^\d+/.test(base.slice(0, hyphenIndex))) {
+    const stripped = base.substring(hyphenIndex + 1);
+    return stripped || base;
+  }
+  return base || fallback || 'document';
+};
+
+/**
+ * Resolve a media/document URL into a reusable Telegram InputFile (`Buffer` or absolute URL).
+ * Reads from local `uploadsDir` first, falls back to DB `file_storage`, then normalizes relative `/uploads/` URLs.
+ */
+const resolveTelegramFileSource = async ({ db, mediaUrl, uploadsDir, fallbackFilename = 'document' }) => {
+  if (!mediaUrl) return null;
+  const rawFilename = mediaUrl.split('/').pop().split('?')[0];
+  const cleanFilename = extractCleanFilename(rawFilename, fallbackFilename);
+  const filePath = uploadsDir ? path.join(uploadsDir, rawFilename) : null;
+
+  if (filePath && fs.existsSync(filePath)) {
+    return {
+      source: fs.readFileSync(filePath),
+      filename: cleanFilename
+    };
+  }
+
+  if (db) {
+    try {
+      const storageRow = await db.prepare(
+        'SELECT data, mime_type FROM file_storage WHERE path = ? OR path = ?'
+      ).get(rawFilename, `/uploads/${rawFilename}`);
+      if (storageRow && storageRow.data) {
+        return {
+          source: Buffer.from(storageRow.data, 'base64'),
+          filename: cleanFilename,
+          mimeType: storageRow.mime_type || undefined
+        };
+      }
+    } catch (e) { }
+  }
+
+  const baseUrl = (process.env.WEBSITE_URL || 'https://friendshub-pewx.onrender.com').replace(/\/$/, '');
+  const fullUrl = mediaUrl.startsWith('/') ? `${baseUrl}${mediaUrl}` : mediaUrl;
+  return {
+    url: fullUrl,
+    filename: cleanFilename
+  };
+};
+
+/**
+ * Send Photo or Document to an explicit list of Telegram recipient IDs using independent Buffer copies.
+ */
+const sendMediaToRecipients = async (bot, recipients, mediaKind, resolvedSource, caption, extraOptions = {}) => {
+  if (!bot || !Array.isArray(recipients) || recipients.length === 0) {
+    return { deliveredCount: 0, failedCount: 0 };
+  }
+
+  const uniqueRecipients = Array.from(new Set(recipients.map((id) => String(id).trim()).filter((id) => /^-?\d+$/.test(id))));
+  let deliveredCount = 0;
+  let failedCount = 0;
+
+  const results = await Promise.allSettled(
+    uniqueRecipients.map(async (chatId) => {
+      // Create a fresh Buffer view per recipient so multi-recipient fan-out never races on a consumed stream
+      const inputFile = resolvedSource.source
+        ? { source: Buffer.from(resolvedSource.source), filename: resolvedSource.filename }
+        : { url: resolvedSource.url, filename: resolvedSource.filename };
+
+      if (mediaKind === 'photo') {
+        await bot.telegram.sendPhoto(chatId, inputFile, {
+          caption,
+          parse_mode: 'HTML',
+          ...extraOptions
+        });
+      } else {
+        await bot.telegram.sendDocument(chatId, inputFile, {
+          caption,
+          parse_mode: 'HTML',
+          ...extraOptions
+        });
+      }
+      return { chatId, success: true };
+    })
+  );
+
+  for (const r of results) {
+    if (r.status === 'fulfilled') deliveredCount++;
+    else failedCount++;
+  }
+
+  return { deliveredCount, failedCount };
+};
+
+/**
+ * Send a Document attachment to specific recipients (or all approved members if `recipients` omitted).
+ */
+const sendDocumentToRecipients = async (bot, db, docSource, filename, caption, extraOptions = {}, recipients = null) => {
+  const targetRecipients = Array.isArray(recipients) ? recipients : await getApprovedMemberRecipients(db);
+  const normalizedSource = Buffer.isBuffer(docSource)
+    ? { source: docSource, filename: filename || 'document' }
+    : docSource && docSource.source
+      ? { source: docSource.source, filename: docSource.filename || filename || 'document' }
+      : { url: docSource?.url || docSource, filename: docSource?.filename || filename || 'document' };
+
+  return sendMediaToRecipients(bot, targetRecipients, 'document', normalizedSource, caption, extraOptions);
+};
+
+/**
  * 1. WEBSITE VISITS NOTIFICATION
  * SUPER_ADMIN:
  * 🌐 WEBSITE VISIT
@@ -492,7 +643,7 @@ const notifyLoginAttempt = async ({ bot, db, email, ip }) => {
  * 📅 Nov 19, 2026 | ⏰ 09:19 PM
  * 💭 Message: "Hello!"
  */
-const notifyNewChat = async ({ bot, db, sender, content, mediaUrl, mediaType, receiverId, uploadsDir, via = 'Live Chat' }) => {
+const notifyNewChat = async ({ bot, db, sender, content, mediaUrl, mediaType, receiverId, uploadsDir, via = 'Live Chat', excludeTgId = null }) => {
   if (!bot) return;
 
   const time = getAddisTime();
@@ -500,38 +651,43 @@ const notifyNewChat = async ({ bot, db, sender, content, mediaUrl, mediaType, re
   const fromDisplay = sender?.email || sender?.nickname || sender?.full_name || 'Member';
   const viaDisplay = via || (receiverId ? 'Private Message' : 'Live Chat');
 
-  const caption =
-    `💬 <b>NEW CHAT MESSAGE</b>\n\n` +
-    `👤 <b>From:</b> ${escapeHtml(fromDisplay)}\n` +
-    `📍 <b>Via:</b> ${escapeHtml(viaDisplay)}\n` +
-    `📅 ${date} | ⏰ ${time}\n` +
-    `💭 <b>Message:</b> "${escapeHtml(content || '(Media attachment)')}"`;
+  const resolved = mediaUrl
+    ? await resolveTelegramFileSource({ db, mediaUrl, uploadsDir })
+    : null;
+
+  const captionLines = [
+    `💬 <b>NEW CHAT MESSAGE</b>`,
+    ``,
+    `👤 <b>From:</b> ${escapeHtml(fromDisplay)}`,
+    `📍 <b>Via:</b> ${escapeHtml(viaDisplay)}`,
+    `📅 ${date} | ⏰ ${time}`
+  ];
+
+  if (resolved && mediaType !== 'image') {
+    captionLines.push(`📄 <b>File:</b> <code>${escapeHtml(resolved.filename)}</code>`);
+  }
+
+  if (content && String(content).trim()) {
+    captionLines.push(`💭 <b>Message:</b> "${escapeHtml(String(content).trim())}"`);
+  } else if (!resolved || mediaType === 'image') {
+    captionLines.push(`💭 <b>Message:</b> "${escapeHtml(content || '(Media attachment)')}"`);
+  }
+
+  const caption = captionLines.join('\n');
 
   if (mediaUrl) {
-    const filename = mediaUrl.split('/').pop();
-    const filePath = uploadsDir ? path.join(uploadsDir, filename) : null;
+    const excludeSet = new Set(
+      excludeTgId ? [String(excludeTgId).trim()] : []
+    );
+    const recipients = (await getAdminRecipients(db)).filter((id) => !excludeSet.has(String(id).trim()));
+    if (recipients.length === 0) return;
 
-    if (filePath && fs.existsSync(filePath)) {
-      if (mediaType === 'image') {
-        const fileStream = fs.createReadStream(filePath);
-        await sendPhotoToAllAdmins(bot, db, { source: fileStream }, caption);
-        return;
-      } else {
-        const fileStream = fs.createReadStream(filePath);
-        let cleanFilename = filename;
-        const hyphenIndex = filename.indexOf('-');
-        if (hyphenIndex !== -1) cleanFilename = filename.substring(hyphenIndex + 1);
-        await sendDocumentToAllAdmins(bot, db, { source: fileStream, filename: cleanFilename }, cleanFilename, caption);
-        return;
-      }
+    if (mediaType === 'image') {
+      await sendMediaToRecipients(bot, recipients, 'photo', resolved, caption);
+      return;
     } else {
-      if (mediaType === 'image') {
-        await sendPhotoToAllAdmins(bot, db, { url: mediaUrl }, caption);
-        return;
-      } else {
-        await sendDocumentToAllAdmins(bot, db, { url: mediaUrl }, filename, caption);
-        return;
-      }
+      await sendMediaToRecipients(bot, recipients, 'document', resolved, caption);
+      return;
     }
   }
 
@@ -632,28 +788,11 @@ const notifyNewMedia = async ({ bot, db, uploader, title, caption: mediaCaption,
     `📅 <b>Date:</b> ${date} | ⏰ <b>Time:</b> ${time}`;
 
   if (mediaUrl) {
-    const filename = mediaUrl.split('/').pop();
-    const filePath = uploadsDir ? path.join(uploadsDir, filename) : null;
-
-    if (filePath && fs.existsSync(filePath)) {
-      if (mediaType === 'image' || (!mediaType && /\.(jpg|jpeg|png|gif|webp)$/i.test(filename))) {
-        const fileStream = fs.createReadStream(filePath);
-        await sendPhotoToAllAdmins(bot, db, { source: fileStream }, notificationCaption);
-        return;
-      } else {
-        const fileStream = fs.createReadStream(filePath);
-        await sendDocumentToAllAdmins(bot, db, { source: fileStream, filename }, filename, notificationCaption);
-        return;
-      }
-    } else {
-      if (mediaType === 'image' || (!mediaType && /\.(jpg|jpeg|png|gif|webp)$/i.test(mediaUrl))) {
-        await sendPhotoToAllAdmins(bot, db, { url: mediaUrl }, notificationCaption);
-        return;
-      } else {
-        await sendDocumentToAllAdmins(bot, db, { url: mediaUrl }, filename, notificationCaption);
-        return;
-      }
-    }
+    const resolved = await resolveTelegramFileSource({ db, mediaUrl, uploadsDir });
+    const isImage = mediaType === 'image' || (!mediaType && /\.(jpg|jpeg|png|gif|webp)$/i.test(resolved?.filename || mediaUrl));
+    const recipients = await getAdminRecipients(db);
+    await sendMediaToRecipients(bot, recipients, isImage ? 'photo' : 'document', resolved, notificationCaption);
+    return;
   }
 
   await sendToAllAdmins(bot, db, notificationCaption);
@@ -807,7 +946,10 @@ const formatFinancialSummaryText = (totals) => {
 
 module.exports = {
   getAdminRecipients,
+  getApprovedMemberRecipients,
   getSeparatedRecipients,
+  resolveTelegramFileSource,
+  extractCleanFilename,
   calculateFinancialTotals,
   calculateMemberMissed,
   getConsecutiveSaturdays,
@@ -815,6 +957,7 @@ module.exports = {
   sendToAllAdmins,
   sendPhotoToAllAdmins,
   sendDocumentToAllAdmins,
+  sendDocumentToRecipients,
   notifyWebsiteVisit,
   notifyLoginAttempt,
   notifyNewChat,

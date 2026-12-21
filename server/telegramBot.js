@@ -80,6 +80,227 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
   const PROFILE_CACHE_TTL_MS = 120000;
   const tgProfileCache = new Map();
   const tgBoundCache = new Map();
+  const pendingDocuments = new Map(); // tgId -> { fileName, originalName, fileUrl, mimeType, docLabel, docIcon, mediaType, isPdf, isWord, caption, sizeBytes, createdAt }
+
+  // Persist a Telegram-uploaded buffer both to local UPLOADS_DIR and DB file_storage (survives Render restarts)
+  const persistTelegramUpload = async (fileName, buffer, mimeType) => {
+    if (UPLOADS_DIR) {
+      if (!fs.existsSync(UPLOADS_DIR)) {
+        fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+      }
+      fs.writeFileSync(path.join(UPLOADS_DIR, fileName), buffer);
+    }
+
+    try {
+      const base64Data = buffer.toString('base64');
+      const existing = await db.prepare('SELECT path FROM file_storage WHERE path = ?').get(fileName).catch(() => null);
+      if (existing) {
+        await db.prepare('UPDATE file_storage SET data = ?, mime_type = ? WHERE path = ?').run(base64Data, mimeType, fileName);
+      } else {
+        await db.prepare('INSERT INTO file_storage (path, data, mime_type) VALUES (?, ?, ?)').run(fileName, base64Data, mimeType);
+      }
+    } catch (e) {
+      console.warn('⚠️ [Telegram] Could not backup upload to file_storage:', e.message);
+    }
+  };
+
+  // Classify incoming Telegram document (focusing on PDF and Word documents)
+  const classifyDocumentFile = (doc) => {
+    const rawName = String(doc?.file_name || '').trim();
+    const ext = path.extname(rawName).toLowerCase();
+    const mime = String(doc?.mime_type || '').toLowerCase();
+
+    if (ext === '.pdf' || mime === 'application/pdf') {
+      return {
+        allowed: true,
+        isPdf: true,
+        isWord: false,
+        icon: '📕',
+        label: 'PDF Document',
+        defaultExt: '.pdf',
+        mimeType: 'application/pdf',
+        mediaType: 'file'
+      };
+    }
+
+    if (
+      ext === '.docx' ||
+      mime === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+    ) {
+      return {
+        allowed: true,
+        isPdf: false,
+        isWord: true,
+        icon: '📘',
+        label: 'Word Document (.docx)',
+        defaultExt: '.docx',
+        mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        mediaType: 'file'
+      };
+    }
+
+    if (ext === '.doc' || mime === 'application/msword') {
+      return {
+        allowed: true,
+        isPdf: false,
+        isWord: true,
+        icon: '📘',
+        label: 'Word Document (.doc)',
+        defaultExt: '.doc',
+        mimeType: 'application/msword',
+        mediaType: 'file'
+      };
+    }
+
+    // Also allow common spreadsheets, slides, text files, or uncompressed image documents
+    const officeMap = {
+      '.xlsx': { icon: '📊', label: 'Excel Spreadsheet', mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', mediaType: 'file' },
+      '.xls': { icon: '📊', label: 'Excel Spreadsheet', mimeType: 'application/vnd.ms-excel', mediaType: 'file' },
+      '.pptx': { icon: '📽️', label: 'Presentation (.pptx)', mimeType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation', mediaType: 'file' },
+      '.ppt': { icon: '📽️', label: 'Presentation (.ppt)', mimeType: 'application/vnd.ms-powerpoint', mediaType: 'file' },
+      '.txt': { icon: '📝', label: 'Text Document', mimeType: 'text/plain', mediaType: 'file' },
+      '.csv': { icon: '📊', label: 'CSV File', mimeType: 'text/csv', mediaType: 'file' }
+    };
+
+    if (officeMap[ext]) {
+      return { allowed: true, isPdf: false, isWord: false, defaultExt: ext, ...officeMap[ext] };
+    }
+
+    if (mime.startsWith('image/') || ['.jpg', '.jpeg', '.png', '.webp', '.gif'].includes(ext)) {
+      return {
+        allowed: true,
+        isPdf: false,
+        isWord: false,
+        icon: '🖼️',
+        label: 'Image File',
+        defaultExt: ext || '.jpg',
+        mimeType: mime || 'image/jpeg',
+        mediaType: 'image'
+      };
+    }
+
+    return { allowed: false, ext, mime };
+  };
+
+  const formatFileSize = (bytes) => {
+    const n = Number(bytes || 0);
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+    return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+  };
+
+  // Publish an uploaded document (PDF / Word / File) to Website Friends Chat + notify admins
+  const publishDocumentToChat = async (profile, ctx, docMeta, { suppressBotNotify = false } = {}) => {
+    const senderUser = profile.user || {
+      id: 4,
+      email: profile.isSuperAdmin ? 'ermiasgesgis@gmail.com' : 'admin@friends.local',
+      nickname: profile.isSuperAdmin ? 'Super Admin' : ([ctx.from?.first_name, ctx.from?.last_name].filter(Boolean).join(' ') || 'Admin')
+    };
+    const now = new Date().toISOString();
+    const contentText = docMeta.caption || '';
+
+    const result = await db.prepare(
+      'INSERT INTO messages (sender_id, receiver_id, reply_to_id, content, media_url, media_type, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
+    ).run(senderUser.id, null, null, contentText, docMeta.fileUrl, docMeta.mediaType || 'file', now);
+
+    const broadcastMsg = {
+      id: result.lastInsertRowid,
+      sender_id: senderUser.id,
+      sender_email: senderUser.email,
+      sender_nickname: senderUser.nickname || senderUser.full_name,
+      sender_full_name: senderUser.full_name || senderUser.nickname || senderUser.email,
+      sender_profile_picture: senderUser.profile_picture || null,
+      receiver_id: null,
+      reply_to_id: null,
+      content: contentText,
+      media_url: docMeta.fileUrl,
+      media_type: docMeta.mediaType || 'file',
+      created_at: now
+    };
+
+    io.to('private').emit('receive_message', broadcastMsg);
+    logAction(
+      senderUser.id,
+      'TG_POST_DOCUMENT',
+      `Shared ${docMeta.docLabel} "${docMeta.originalName}" to Friends Chat via Telegram`
+    );
+
+    if (!suppressBotNotify) {
+      botNotifier.notifyNewChat({
+        bot, db,
+        sender: senderUser,
+        content: contentText,
+        mediaUrl: docMeta.fileUrl,
+        mediaType: docMeta.mediaType || 'file',
+        receiverId: null,
+        uploadsDir: UPLOADS_DIR,
+        via: 'Telegram',
+        excludeTgId: ctx.from?.id?.toString()
+      }).catch(console.error);
+    }
+
+    return broadcastMsg;
+  };
+
+  // Deliver a PDF / Word / Document directly via Telegram DM to approved bot members & admins
+  const shareDocumentViaTelegram = async (profile, ctx, docMeta) => {
+    const senderTgId = ctx.from?.id?.toString();
+    const senderName =
+      profile.user?.full_name ||
+      profile.user?.nickname ||
+      [ctx.from?.first_name, ctx.from?.last_name].filter(Boolean).join(' ') ||
+      profile.user?.email ||
+      'Admin';
+
+    const resolved = await botNotifier.resolveTelegramFileSource({
+      db,
+      mediaUrl: docMeta.fileUrl,
+      uploadsDir: UPLOADS_DIR,
+      fallbackFilename: docMeta.originalName
+    });
+
+    const allRecipients = await botNotifier.getApprovedMemberRecipients(db);
+    const excludeSet = new Set([String(senderTgId).trim()]);
+    if (docMeta.alreadyNotifiedAdmins) {
+      const adminIds = await botNotifier.getAdminRecipients(db);
+      for (const aid of adminIds) excludeSet.add(String(aid).trim());
+    }
+    const otherRecipients = allRecipients.filter((id) => !excludeSet.has(String(id).trim()));
+
+    if (otherRecipients.length === 0) {
+      return { deliveredCount: 0, failedCount: 0, noOtherRecipients: true };
+    }
+
+    const headerLabel = docMeta.isPdf
+      ? 'SHARED PDF DOCUMENT'
+      : docMeta.isWord
+        ? 'SHARED WORD DOCUMENT'
+        : 'SHARED DOCUMENT';
+
+    const tgCaption =
+      `📄 <b>${headerLabel}</b>\n\n` +
+      `👤 <b>Shared by:</b> ${escapeHtml(senderName)}\n` +
+      `${docMeta.docIcon || '📎'} <b>File:</b> <code>${escapeHtml(docMeta.originalName)}</code>` +
+      (docMeta.caption ? `\n📝 <b>Note:</b> "${escapeHtml(docMeta.caption)}"` : '');
+
+    const res = await botNotifier.sendDocumentToRecipients(
+      bot,
+      db,
+      resolved,
+      docMeta.originalName,
+      tgCaption,
+      {},
+      otherRecipients
+    );
+
+    logAction(
+      profile.user?.id || null,
+      'TG_SHARE_DOCUMENT_BOT',
+      `Delivered ${docMeta.docLabel} "${docMeta.originalName}" via Telegram bot to ${res.deliveredCount} member(s)`
+    );
+
+    return { ...res, noOtherRecipients: false, targetCount: otherRecipients.length };
+  };
 
   const invalidateTgCache = (tgId) => {
     if (!tgId) return;
@@ -652,6 +873,9 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
         Markup.button.callback('🖼️ Post to Gallery', 'menu_post_gallery')
       ],
       [
+        Markup.button.callback('📄 Share PDF / Word', 'menu_post_document')
+      ],
+      [
         Markup.button.callback('📢 Broadcast Announcement', 'menu_post_announce')
       ],
       [
@@ -674,6 +898,20 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
     ctx.reply(
       '💬 <b>Post to Live Chat</b>\n\n' +
       'Please send the message you want to post to the website live chat.\n\n' +
+      '<i>(Tap ❌ Cancel below if you change your mind)</i>',
+      { parse_mode: 'HTML', ...getCancelKeyboard() }
+    );
+  });
+
+  bot.action('menu_post_document', async (ctx) => {
+    const profile = await getTelegramProfile(ctx);
+    if (!profile.canPost) return ctx.answerCbQuery('⛔ Access Denied', { show_alert: true });
+    userStates.set(ctx.from.id.toString(), { action: 'awaiting_document_share' });
+    if (ctx.callbackQuery) await ctx.answerCbQuery();
+    ctx.reply(
+      '📄 <b>Share PDF or Word Document</b>\n\n' +
+      'Please send a <b>PDF (.pdf)</b> or <b>Word (.doc, .docx)</b> file right now (you may include an optional caption).\n\n' +
+      'Once uploaded, you can share it to <b>Website Friends Chat</b>, directly to <b>Approved Telegram Members</b>, or <b>Both</b>.\n\n' +
       '<i>(Tap ❌ Cancel below if you change your mind)</i>',
       { parse_mode: 'HTML', ...getCancelKeyboard() }
     );
@@ -720,7 +958,14 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
     const profile = await getTelegramProfile(ctx);
     if (!profile.canPost) return ctx.reply('⛔ Only Admins can post to live chat.');
     userStates.set(ctx.from.id.toString(), { action: 'awaiting_chat_post' });
-    ctx.reply('💬 <b>Post to Live Chat</b>\n\nPlease send your message:', { parse_mode: 'HTML', ...getCancelKeyboard() });
+    ctx.reply('💬 <b>Post to Live Chat</b>\n\nPlease send your message, photo, or PDF/Word document:', { parse_mode: 'HTML', ...getCancelKeyboard() });
+  });
+
+  bot.hears(['📄 Share PDF / Word', 'Share PDF / Word'], async (ctx) => {
+    const profile = await getTelegramProfile(ctx);
+    if (!profile.canPost) return ctx.reply('⛔ Only Admins can share PDF or Word documents.');
+    userStates.set(ctx.from.id.toString(), { action: 'awaiting_document_share' });
+    ctx.reply('📄 <b>Share PDF or Word Document</b>\n\nPlease send a PDF (.pdf) or Word (.doc, .docx) file (max 20 MB):', { parse_mode: 'HTML', ...getCancelKeyboard() });
   });
 
   bot.hears('📢 Announcement', async (ctx) => {
@@ -742,6 +987,7 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
     const tgId = ctx.from.id.toString();
     userStates.delete(tgId);
     pendingPosts.delete(tgId);
+    pendingDocuments.delete(tgId);
     const profile = await getTelegramProfile(ctx);
     const keyboard = profile.isAdmin ? getAdminKeyboard(profile.isSuperAdmin) : getMemberKeyboard();
     ctx.reply('❌ Action cancelled.', keyboard);
@@ -3088,6 +3334,7 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
       const fileName = `${Date.now()}-tg-photo.jpg`;
       const localPath = path.join(UPLOADS_DIR, fileName);
       fs.writeFileSync(localPath, buffer);
+      await persistTelegramUpload(fileName, buffer, 'image/jpeg');
       const fileUrl = `/uploads/${fileName}`;
 
       const rawCaption = (ctx.message.caption || '').trim();
@@ -3171,6 +3418,248 @@ module.exports = function setupTelegramBot({ bot, db, io, logAction, UPLOADS_DIR
       console.error('Error handling Telegram photo:', err);
       ctx.reply('⚠️ Error uploading photo: ' + err.message, getAdminKeyboard(profile.isSuperAdmin));
     }
+  });
+
+  // Document Handler (PDF, Word .doc/.docx, and supported files sent to bot)
+  bot.on('document', async (ctx) => {
+    const profile = await getTelegramProfile(ctx);
+    const tgId = ctx.from?.id?.toString();
+    if (!tgId) return;
+
+    if (!profile || profile.isPending || !profile.canView) {
+      return ctx.reply('⛔ Access Denied: You need approved bot access to share documents.');
+    }
+
+    if (!profile.canPost) {
+      return ctx.reply('⛔ Access Denied: Only Admins and Super Admin can share PDF or Word documents via the bot.');
+    }
+
+    const doc = ctx.message?.document;
+    if (!doc || !doc.file_id) return;
+
+    const docInfo = classifyDocumentFile(doc);
+    if (!docInfo.allowed) {
+      return ctx.reply(
+        '⚠️ <b>Unsupported Document Type</b>\n\n' +
+        'Supported documents: <b>PDF (.pdf)</b> and <b>Word (.doc, .docx)</b> (plus Excel, PowerPoint, and text files).',
+        { parse_mode: 'HTML' }
+      );
+    }
+
+    // Telegram Bot API caps getFile downloads at 20 MB
+    if (doc.file_size && doc.file_size > 20 * 1024 * 1024) {
+      return ctx.reply(
+        '⚠️ <b>File Too Large (20 MB Limit)</b>\n\n' +
+        'Telegram bots can download files up to 20 MB. Please send a smaller document or upload directly on the website.',
+        { parse_mode: 'HTML', ...getMainKeyboard(profile) }
+      );
+    }
+
+    const state = userStates.get(tgId);
+    userStates.delete(tgId);
+
+    try {
+      const fileLink = await ctx.telegram.getFileLink(doc.file_id);
+      const res = await fetch(fileLink.href);
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status} downloading Telegram document`);
+      }
+
+      const buffer = Buffer.from(await res.arrayBuffer());
+      const rawOrigName = path.basename(doc.file_name || `document${docInfo.defaultExt}`);
+      const safeOriginalName = rawOrigName
+        .replace(/[^a-zA-Z0-9._()\s-]/g, '_')
+        .replace(/\s+/g, '_')
+        .replace(/^_+/, '') || `document${docInfo.defaultExt}`;
+      const finalOriginalName = path.extname(safeOriginalName)
+        ? safeOriginalName
+        : `${safeOriginalName}${docInfo.defaultExt}`;
+
+      const fileName = `${Date.now()}-${finalOriginalName}`;
+      await persistTelegramUpload(fileName, buffer, docInfo.mimeType);
+      const fileUrl = `/uploads/${fileName}`;
+      const caption = ctx.message.caption ? ctx.message.caption.trim() : '';
+
+      const docMeta = {
+        fileName,
+        originalName: finalOriginalName,
+        fileUrl,
+        mimeType: docInfo.mimeType,
+        docLabel: docInfo.label,
+        docIcon: docInfo.icon,
+        mediaType: docInfo.mediaType,
+        isPdf: Boolean(docInfo.isPdf),
+        isWord: Boolean(docInfo.isWord),
+        caption,
+        sizeBytes: buffer.length,
+        createdAt: Date.now()
+      };
+
+      // If user explicitly chose "Post to Live Chat", post straight to chat immediately
+      if (state?.action === 'awaiting_chat_post') {
+        await publishDocumentToChat(profile, ctx, docMeta);
+        docMeta.alreadyNotifiedAdmins = true;
+        pendingDocuments.set(tgId, docMeta);
+        await ctx.reply(
+          `✅ <b>${escapeHtml(docMeta.docLabel)} Posted to Friends Chat!</b>\n\n` +
+          `${docMeta.docIcon} <b>File:</b> <code>${escapeHtml(docMeta.originalName)}</code> (${formatFileSize(docMeta.sizeBytes)})\n` +
+          (caption ? `📝 <b>Note:</b> "${escapeHtml(caption)}"\n` : '') +
+          `\nWant to also push the file to all approved Telegram bot members?`,
+          {
+            parse_mode: 'HTML',
+            ...Markup.inlineKeyboard([
+              [Markup.button.callback('👥 Also Send to All Bot Members', 'doc_share_members')],
+              [Markup.button.callback('✅ Done', 'doc_share_done')]
+            ])
+          }
+        );
+        await ctx.reply('🏠 Main Menu restored.', getMainKeyboard(profile)).catch(() => { });
+        return;
+      }
+
+      // Default or awaiting_document_share: let admin pick target destination in 1 tap
+      pendingDocuments.set(tgId, docMeta);
+      const sizeStr = formatFileSize(docMeta.sizeBytes);
+      await ctx.reply(
+        `📄 <b>DOCUMENT READY TO SHARE</b>\n\n` +
+        `${docMeta.docIcon} <b>File:</b> <code>${escapeHtml(docMeta.originalName)}</code>\n` +
+        `📦 <b>Format:</b> ${escapeHtml(docMeta.docLabel)} · ${sizeStr}\n` +
+        (caption ? `📝 <b>Note:</b> "${escapeHtml(caption)}"\n` : '') +
+        `\nChoose where to share this document:`,
+        {
+          parse_mode: 'HTML',
+          ...Markup.inlineKeyboard([
+            [
+              Markup.button.callback('💬 Friends Chat', 'doc_share_chat'),
+              Markup.button.callback('👥 Bot Members', 'doc_share_members')
+            ],
+            [Markup.button.callback('🚀 Share Both (Chat + Bot Members)', 'doc_share_both')],
+            [Markup.button.callback('❌ Cancel', 'doc_share_cancel')]
+          ])
+        }
+      );
+    } catch (err) {
+      console.error('Telegram document upload error:', err);
+      await ctx.reply('❌ Failed to process your document. Please try again.', getMainKeyboard(profile)).catch(() => { });
+    }
+  });
+
+  // Inline action: doc_share_chat
+  bot.action('doc_share_chat', async (ctx) => {
+    const tgId = ctx.from?.id?.toString();
+    const profile = await getTelegramProfile(ctx);
+    if (!profile?.canPost) {
+      return ctx.answerCbQuery('⛔ Only Admins can share documents.', { show_alert: true });
+    }
+
+    const docMeta = pendingDocuments.get(tgId);
+    if (!docMeta) {
+      await ctx.answerCbQuery('Document expired', { show_alert: true });
+      return ctx.editMessageText('⚠️ Document upload expired. Please send the file again.');
+    }
+
+    await ctx.answerCbQuery('Posting to Friends Chat...');
+    await publishDocumentToChat(profile, ctx, docMeta);
+    pendingDocuments.delete(tgId);
+
+    const fullUrl = `${WEBSITE_URL.replace(/\/$/, '')}${docMeta.fileUrl}`;
+    await ctx.editMessageText(
+      `✅ <b>Shared to Website Friends Chat!</b>\n\n` +
+      `${docMeta.docIcon} <b>File:</b> <code>${escapeHtml(docMeta.originalName)}</code> (${formatFileSize(docMeta.sizeBytes)})\n` +
+      (docMeta.caption ? `📝 <b>Note:</b> "${escapeHtml(docMeta.caption)}"\n` : '') +
+      `🔗 <a href="${escapeHtml(fullUrl)}">Direct Download Link</a>`,
+      { parse_mode: 'HTML' }
+    ).catch(() => { });
+    await ctx.reply('🏠 Main Menu restored.', getMainKeyboard(profile)).catch(() => { });
+  });
+
+  // Inline action: doc_share_members
+  bot.action('doc_share_members', async (ctx) => {
+    const tgId = ctx.from?.id?.toString();
+    const profile = await getTelegramProfile(ctx);
+    if (!profile?.canPost) {
+      return ctx.answerCbQuery('⛔ Only Admins can share documents.', { show_alert: true });
+    }
+
+    const docMeta = pendingDocuments.get(tgId);
+    if (!docMeta) {
+      await ctx.answerCbQuery('Document expired', { show_alert: true });
+      return ctx.editMessageText('⚠️ Document upload expired. Please send the file again.');
+    }
+
+    await ctx.answerCbQuery('Sending to bot members...');
+    const res = await shareDocumentViaTelegram(profile, ctx, docMeta);
+    pendingDocuments.delete(tgId);
+
+    const statusLine = res.noOtherRecipients
+      ? '⚠️ <i>No other approved bot members/admins currently linked on Telegram.</i>'
+      : `👥 <b>Delivered to:</b> ${res.deliveredCount} member(s)${res.failedCount > 0 ? ` (${res.failedCount} failed)` : ''}`;
+
+    await ctx.editMessageText(
+      `✅ <b>Document Shared via Telegram Bot!</b>\n\n` +
+      `${docMeta.docIcon} <b>File:</b> <code>${escapeHtml(docMeta.originalName)}</code> (${formatFileSize(docMeta.sizeBytes)})\n` +
+      (docMeta.caption ? `📝 <b>Note:</b> "${escapeHtml(docMeta.caption)}"\n` : '') +
+      statusLine,
+      { parse_mode: 'HTML' }
+    ).catch(() => { });
+    await ctx.reply('🏠 Main Menu restored.', getMainKeyboard(profile)).catch(() => { });
+  });
+
+  // Inline action: doc_share_both
+  bot.action('doc_share_both', async (ctx) => {
+    const tgId = ctx.from?.id?.toString();
+    const profile = await getTelegramProfile(ctx);
+    if (!profile?.canPost) {
+      return ctx.answerCbQuery('⛔ Only Admins can share documents.', { show_alert: true });
+    }
+
+    const docMeta = pendingDocuments.get(tgId);
+    if (!docMeta) {
+      await ctx.answerCbQuery('Document expired', { show_alert: true });
+      return ctx.editMessageText('⚠️ Document upload expired. Please send the file again.');
+    }
+
+    await ctx.answerCbQuery('Sharing everywhere...');
+    await publishDocumentToChat(profile, ctx, docMeta, { suppressBotNotify: true });
+    const res = await shareDocumentViaTelegram(profile, ctx, docMeta);
+    pendingDocuments.delete(tgId);
+
+    const fullUrl = `${WEBSITE_URL.replace(/\/$/, '')}${docMeta.fileUrl}`;
+    const memberLine = res.noOtherRecipients
+      ? '👥 <b>Telegram Members:</b> No other bound members yet'
+      : `👥 <b>Telegram Members:</b> Sent to ${res.deliveredCount} member(s)${res.failedCount > 0 ? ` (${res.failedCount} failed)` : ''}`;
+
+    await ctx.editMessageText(
+      `🚀 <b>Shared to Chat &amp; Telegram Members!</b>\n\n` +
+      `${docMeta.docIcon} <b>File:</b> <code>${escapeHtml(docMeta.originalName)}</code> (${formatFileSize(docMeta.sizeBytes)})\n` +
+      (docMeta.caption ? `📝 <b>Note:</b> "${escapeHtml(docMeta.caption)}"\n` : '') +
+      `💬 <b>Website Chat:</b> Posted live (<a href="${escapeHtml(fullUrl)}">Download Link</a>)\n` +
+      memberLine,
+      { parse_mode: 'HTML' }
+    ).catch(() => { });
+    await ctx.reply('🏠 Main Menu restored.', getMainKeyboard(profile)).catch(() => { });
+  });
+
+  // Inline action: doc_share_done / doc_share_cancel
+  bot.action('doc_share_done', async (ctx) => {
+    const tgId = ctx.from?.id?.toString();
+    const docMeta = pendingDocuments.get(tgId);
+    pendingDocuments.delete(tgId);
+    await ctx.answerCbQuery('Done');
+    await ctx.editMessageText(
+      `✅ <b>Document Posted to Friends Chat!</b>` +
+      (docMeta ? `\n\n${docMeta.docIcon} <code>${escapeHtml(docMeta.originalName)}</code>` : ''),
+      { parse_mode: 'HTML' }
+    ).catch(() => { });
+  });
+
+  bot.action('doc_share_cancel', async (ctx) => {
+    const tgId = ctx.from?.id?.toString();
+    const profile = await getTelegramProfile(ctx);
+    pendingDocuments.delete(tgId);
+    await ctx.answerCbQuery('Cancelled');
+    await ctx.editMessageText('❌ Document sharing cancelled.').catch(() => { });
+    await ctx.reply('🏠 Main Menu restored.', getMainKeyboard(profile)).catch(() => { });
   });
 
   // Inline action: publish_chat
