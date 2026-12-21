@@ -1033,20 +1033,25 @@ function createPdfCanvas(data) {
     totalsRow = null,
     emptyText = 'No records in this period.',
     rowHeight = 15,
+    headerHeight = 18,
+    totalHeight = 18,
+    titleFontSize = 9.8,
+    titleGap = 16,
+    bottomGap = 10,
     fontSize = 7.6,
     allowPagination = true
   }) => {
     const drawHeader = () => {
       if (sectionTitle) {
-        addText(sectionTitle, LEFT, y, { font: 'F2', size: 9.8, rgb: [0.06, 0.1, 0.16] });
-        y -= 16;
+        addText(sectionTitle, LEFT, y, { font: 'F2', size: titleFontSize, rgb: [0.06, 0.1, 0.16] });
+        y -= titleGap;
       }
-      const hdrH = 18;
+      const hdrH = headerHeight;
       addRect(LEFT, y - hdrH + 4, CONTENT_W, hdrH, [0.06, 0.1, 0.16], [0.06, 0.1, 0.16]);
       let cx = LEFT;
       columns.forEach((col, cIdx) => {
         if (cIdx > 0) addLine(cx, y - hdrH + 4, cx, y + 4, [0.24, 0.3, 0.4], 0.5);
-        addText(col.label, cx + 5, y - 9, { font: 'F2', size: fontSize, rgb: [1, 1, 1], maxChars: col.maxChars || 0 });
+        addText(col.label, cx + 5, y - hdrH + 9, { font: 'F2', size: fontSize, rgb: [1, 1, 1], maxChars: col.maxChars || 0 });
         cx += col.width;
       });
       y -= hdrH;
@@ -1060,7 +1065,7 @@ function createPdfCanvas(data) {
     if (!rows || rows.length === 0) {
       addRect(LEFT, y - 16 + 4, CONTENT_W, 18, [0.99, 0.97, 0.93], [0.84, 0.87, 0.92]);
       addText(emptyText, LEFT + 8, y - 9, { font: 'F3', size: 8, rgb: [0.55, 0.35, 0.1] });
-      y -= 24;
+      y -= (14 + bottomGap);
       return;
     }
 
@@ -1078,7 +1083,7 @@ function createPdfCanvas(data) {
         const rawVal = typeof col.value === 'function' ? col.value(row) : row[col.key];
         const rgb = typeof col.rgb === 'function' ? col.rgb(row) : (col.rgb || [0.08, 0.11, 0.18]);
         const font = col.font || 'F1';
-        addText(String(rawVal ?? ''), cx + 5, botY + 4, { font, size: fontSize, rgb, maxChars: col.maxChars || 0 });
+        addText(String(rawVal ?? ''), cx + 5, botY + Math.max(3, (rowHeight - fontSize) / 2), { font, size: fontSize, rgb, maxChars: col.maxChars || 0 });
         cx += col.width;
       });
       y -= rowHeight;
@@ -1086,9 +1091,9 @@ function createPdfCanvas(data) {
 
     if (totalsRow) {
       if (allowPagination) {
-        ensureSpace(19, drawHeader);
+        ensureSpace(totalHeight + 2, drawHeader);
       }
-      const totH = 18;
+      const totH = totalHeight;
       const topY = y + 4;
       const botY = y - totH + 4;
       addRect(LEFT, botY, CONTENT_W, totH, [0.91, 0.97, 0.93], [0.45, 0.65, 0.52], 0.75);
@@ -1097,13 +1102,13 @@ function createPdfCanvas(data) {
         if (cIdx > 0) addLine(cx, botY, cx, topY, [0.65, 0.78, 0.7], 0.55);
         const rawVal = totalsRow[col.key] !== undefined ? totalsRow[col.key] : '';
         const rgb = (totalsRow._rgb && totalsRow._rgb[col.key]) || [0.04, 0.25, 0.12];
-        addText(String(rawVal), cx + 5, botY + 5, { font: 'F2', size: fontSize, rgb, maxChars: col.maxChars || 0 });
+        addText(String(rawVal), cx + 5, botY + Math.max(3.5, (totH - fontSize) / 2), { font: 'F2', size: fontSize, rgb, maxChars: col.maxChars || 0 });
         cx += col.width;
       });
       y -= totH;
     }
 
-    y -= 10;
+    y -= bottomGap;
   };
 
   const drawKpiGrid = (kpis, cols = 2, cardH = 36) => {
@@ -1119,7 +1124,7 @@ function createPdfCanvas(data) {
         addText(k.label, kx + 7, rowY + cardH - 11, { font: 'F2', size: 6.8, rgb: [0.38, 0.45, 0.54], maxChars: cols === 3 ? 26 : 38 });
         addText(k.val, kx + 7, rowY + 12, { font: 'F2', size: cols === 3 ? 9.2 : 10, rgb: k.valRgb || [0.04, 0.45, 0.2], maxChars: cols === 3 ? 24 : 34 });
         if (k.sub) {
-          addText(k.sub, kx + 7, rowY + 3, { font: 'F1', size: cols === 3 ? 6.2 : 6.6, rgb: [0.45, 0.5, 0.58], maxChars: cols === 3 ? 34 : 48 });
+          addText(k.sub, kx + 7, rowY + 3, { font: 'F1', size: cols === 3 ? 6.0 : 6.6, rgb: [0.45, 0.5, 0.58], maxChars: cols === 3 ? 44 : 50 });
         }
       }
       y -= (cardH + 5);
@@ -1327,29 +1332,30 @@ function generateMonthlySnapshotPdf(data) {
 }
 
 /**
- * 2) YEARLY PERFORMANCE PDF — Strictly at most 2 pages
- * Page 1: Header, 6 KPIs (YTD Total, Paid vs Missed %, ROI Earned, Consistency Rate),
- *         Vector Monthly Bar Chart (Jan-Dec), Monthly Summary Table + YTD Total.
- * Page 2: Investments Snapshot & Yearly ROI (Started & Status D/M/Y) + Member Breakdown + Totals.
+ * 2) YEARLY PERFORMANCE PDF — Single Continuous Page (Page 1 of 1)
+ * Keeps Header, 6 KPIs (YTD Total, Paid vs Missed %, ROI Earned, Consistency Rate),
+ * Vector Monthly Bar Chart (Jan-Dec), Monthly Summary Table + YTD Total,
+ * Investments Snapshot & Yearly ROI (Started & Status D/M/Y), and Member Breakdown + Totals together on 1 page.
  */
 function generateYearlyPerformancePdf(data) {
   const c = createPdfCanvas(data);
-  const { LEFT, CONTENT_W } = c;
+  const { LEFT, RIGHT, CONTENT_W } = c;
   const ym = data.yearlyMeta;
 
-  // ==================== PAGE 1 ====================
   c.drawWatermark();
-  c.setY(c.PAGE_H - 36);
+  c.setY(c.PAGE_H - 26);
 
-  c.addRect(LEFT, c.getY() - 52, CONTENT_W, 54, [0.043, 0.478, 0.212]);
-  c.addText(`F.R.I.E.N.D.S - YEARLY PERFORMANCE (${ym.year})`, LEFT + 12, c.getY() - 18, { font: 'F2', size: 13.5, rgb: [1, 1, 1] });
-  c.addText(`Scope: ${data.scopeTitle}`, LEFT + 12, c.getY() - 34, { font: 'F1', size: 9, rgb: [0.9, 0.98, 0.92], maxChars: 70 });
-  c.addText(`Generated: ${data.generatedAt}`, LEFT + 390, c.getY() - 18, { font: 'F1', size: 8.2, rgb: [0.9, 0.98, 0.92] });
-  c.addText(`Club Start: ${data.clubStartDate}`, LEFT + 390, c.getY() - 34, { font: 'F1', size: 8.2, rgb: [0.85, 0.98, 0.88] });
-  c.subY(60);
+  // Header Banner
+  c.addRect(LEFT, c.getY() - 42, CONTENT_W, 44, [0.043, 0.478, 0.212]);
+  c.addText(`F.R.I.E.N.D.S - YEARLY PERFORMANCE (${ym.year})`, LEFT + 12, c.getY() - 16, { font: 'F2', size: 12.8, rgb: [1, 1, 1] });
+  c.addText(`Scope: ${data.scopeTitle}`, LEFT + 12, c.getY() - 31, { font: 'F1', size: 8.6, rgb: [0.9, 0.98, 0.92], maxChars: 70 });
+  c.addText(`Generated: ${data.generatedAt}`, RIGHT - 120, c.getY() - 16, { font: 'F1', size: 8, rgb: [0.9, 0.98, 0.92] });
+  c.addText(`Club Start: ${data.clubStartDate}`, RIGHT - 120, c.getY() - 31, { font: 'F1', size: 8, rgb: [0.85, 0.98, 0.88] });
+  c.subY(50);
 
-  c.addText('YEAR-TO-DATE PERFORMANCE METRICS', LEFT, c.getY(), { font: 'F2', size: 9.8, rgb: [0.06, 0.1, 0.16] });
-  c.subY(6);
+  // 6 KPIs (3x2 grid)
+  c.addText('YEAR-TO-DATE PERFORMANCE METRICS', LEFT, c.getY(), { font: 'F2', size: 8.8, rgb: [0.06, 0.1, 0.16] });
+  c.subY(5);
   c.drawKpiGrid([
     { label: 'YTD TOTAL COLLECTED', val: formatEtb(data.summary.total_collected), sub: `Expected YTD: ${formatEtb(ym.ytdExpected)}` },
     {
@@ -1361,30 +1367,29 @@ function generateYearlyPerformancePdf(data) {
     { label: 'ROI EARNED THIS YEAR', val: formatEtb(ym.roiEarnedThisYear), sub: `${ym.roiPercentThisYear}% return on ${formatEtb(ym.capitalInThisYear)}` },
     { label: 'CONSISTENCY RATE', val: `${ym.consistencyRate}%`, sub: `${ym.ytdPaidWeeks} of ${ym.ytdDueWeeks} due weeks paid` },
     { label: 'MONEY AT WORK', val: formatEtb(data.summary.money_at_work), sub: `${data.summary.active_investments_count} active project(s)` },
-    { label: 'AVAILABLE CAPITAL', val: formatEtb(data.summary.available_capital), sub: `Club Age: ${data.clubAge.text}` }
-  ], 3, 35);
-  c.subY(4);
+    { label: 'AVAILABLE CAPITAL', val: formatEtb(data.summary.available_capital), sub: `Age: ${data.clubAge.text}` }
+  ], 3, 31);
+  c.subY(3);
 
   // Vector Monthly Bar Chart (Jan - Dec)
-  c.addText(`MONTHLY COLLECTIONS CHART (${ym.year})`, LEFT, c.getY(), { font: 'F2', size: 9.8, rgb: [0.06, 0.1, 0.16] });
-  c.subY(6);
-  const chartH = 114;
+  c.addText(`MONTHLY COLLECTIONS CHART (${ym.year})`, LEFT, c.getY(), { font: 'F2', size: 8.8, rgb: [0.06, 0.1, 0.16] });
+  c.subY(5);
+  const chartH = 88;
   const chartBot = c.getY() - chartH;
   c.addRect(LEFT, chartBot, CONTENT_W, chartH, [0.985, 0.992, 0.995], [0.85, 0.89, 0.94]);
 
   const maxMonthly = Math.max(1, ...ym.monthlySummary.map(m => m.collected));
-  const plotLeft = LEFT + 42;
+  const plotLeft = LEFT + 40;
   const plotRight = LEFT + CONTENT_W - 10;
   const plotW = plotRight - plotLeft;
-  const plotBot = chartBot + 22;
-  const plotTop = chartBot + chartH - 18;
+  const plotBot = chartBot + 17;
+  const plotTop = chartBot + chartH - 14;
   const plotH = plotTop - plotBot;
 
-  // Gridlines (0%, 50%, 100%)
   for (const frac of [0, 0.5, 1]) {
     const gy = plotBot + plotH * frac;
     c.addLine(plotLeft, gy, plotRight, gy, frac === 0 ? [0.55, 0.62, 0.7] : [0.9, 0.93, 0.96], 0.5);
-    c.addText(formatCompactNum(maxMonthly * frac), LEFT + 6, gy - 2, { font: 'F1', size: 6.8, rgb: [0.45, 0.52, 0.6] });
+    c.addText(formatCompactNum(maxMonthly * frac), LEFT + 6, gy - 2, { font: 'F1', size: 6.4, rgb: [0.45, 0.52, 0.6] });
   }
 
   const slotW = plotW / 12;
@@ -1394,18 +1399,23 @@ function generateYearlyPerformancePdf(data) {
     const bh = maxMonthly > 0 && m.collected > 0 ? Math.max(3, (m.collected / maxMonthly) * plotH) : 0;
     if (bh > 0) {
       c.addRect(bx, plotBot, barW, bh, [0.055, 0.56, 0.27]);
-      c.addText(formatCompactNum(m.collected), bx + 1, plotBot + bh + 3, { font: 'F2', size: 6.5, rgb: [0.04, 0.35, 0.16] });
+      c.addText(formatCompactNum(m.collected), bx + 1, plotBot + bh + 2.5, { font: 'F2', size: 6.2, rgb: [0.04, 0.35, 0.16] });
     }
-    c.addText(m.monthName, bx + 2, chartBot + 9, { font: 'F2', size: 7, rgb: [0.25, 0.32, 0.42] });
+    c.addText(m.monthName, bx + 2, chartBot + 7, { font: 'F2', size: 6.8, rgb: [0.25, 0.32, 0.42] });
   });
 
-  c.setY(chartBot - 12);
+  c.setY(chartBot - 10);
 
-  // Monthly Performance Summary Table (12 rows + YTD Total)
+  // Monthly Performance Breakdown Table (12 rows + YTD Total)
   c.drawTable({
     sectionTitle: `MONTHLY PERFORMANCE BREAKDOWN (${ym.year})`,
-    rowHeight: 14,
-    fontSize: 7.4,
+    titleFontSize: 8.8,
+    titleGap: 13,
+    headerHeight: 15,
+    rowHeight: 11.8,
+    totalHeight: 14.5,
+    bottomGap: 8,
+    fontSize: 7.0,
     allowPagination: false,
     columns: [
       { key: 'monthName', label: 'Month', width: 58, font: 'F2' },
@@ -1432,19 +1442,22 @@ function generateYearlyPerformancePdf(data) {
     }
   });
 
-  // ==================== PAGE 2 (Strictly max 2 pages) ====================
-  c.startNewPage(`F.R.I.E.N.D.S - YEARLY PERFORMANCE (${ym.year})`, `Investments Snapshot & Member Consistency | Generated: ${data.generatedAt}`);
-
+  // Investments Snapshot & Yearly ROI (same single page)
   const totalCapIn = data.roiRows.reduce((s, r) => s + Number(r.capital_in || 0), 0);
   const totalCapOut = data.roiRows.reduce((s, r) => s + Number(r.capital_out || 0), 0);
   const totalProfit = data.roiRows.reduce((s, r) => s + Number(r.profit || 0), 0);
   const overallRoi = totalCapIn > 0 ? ((totalProfit / totalCapIn) * 100).toFixed(2) : '0.00';
 
-  const capRoiRows = data.roiRows.slice(0, 10);
+  const capRoiRows = data.roiRows.slice(0, 6);
   c.drawTable({
-    sectionTitle: `INVESTMENTS SNAPSHOT & YEARLY ROI (${ym.year} · D/M/Y)`,
-    rowHeight: 15,
-    fontSize: 7.3,
+    sectionTitle: `INVESTMENTS SNAPSHOT & YEARLY ROI (${ym.year} | D/M/Y)`,
+    titleFontSize: 8.8,
+    titleGap: 13,
+    headerHeight: 15,
+    rowHeight: 12,
+    totalHeight: 14.5,
+    bottomGap: 8,
+    fontSize: 7.0,
     allowPagination: false,
     emptyText: `No investments active or completed during ${ym.year}.`,
     columns: [
@@ -1454,7 +1467,7 @@ function generateYearlyPerformancePdf(data) {
       { key: 'profit', label: 'Profit', width: 70, value: r => formatEtb(r.profit), rgb: r => r.profit > 0 ? [0.05, 0.48, 0.2] : [0.3, 0.35, 0.42] },
       { key: 'roi_percent', label: 'ROI %', width: 46, value: r => `${r.roi_percent}%` },
       {
-        key: 'status_date_label', label: 'Status / Date (D/M/Y)', width: CONTENT_W - 392, font: 'F2', maxChars: 26,
+        key: 'status_date_label', label: 'Status / Date (D/M/Y)', width: CONTENT_W - 392, font: 'F2', maxChars: 28,
         rgb: r => r.status === 'ACTIVE' ? [0.1, 0.35, 0.78] : [0.05, 0.48, 0.2]
       }
     ],
@@ -1469,13 +1482,19 @@ function generateYearlyPerformancePdf(data) {
     } : null
   });
 
-  const memRows = (data.memberBreakdown || []).slice(0, 12);
+  // Member Yearly Breakdown (same single page)
+  const memRows = (data.memberBreakdown || []).slice(0, 6);
   const memPaidSum = memRows.reduce((s, r) => s + Number(r.paid || 0), 0);
   const memMissedSum = memRows.reduce((s, r) => s + Number(r.missed || 0), 0);
   c.drawTable({
     sectionTitle: `MEMBER YEARLY BREAKDOWN (${ym.year})`,
-    rowHeight: 15,
-    fontSize: 7.5,
+    titleFontSize: 8.8,
+    titleGap: 13,
+    headerHeight: 15,
+    rowHeight: 12,
+    totalHeight: 14.5,
+    bottomGap: 4,
+    fontSize: 7.0,
     allowPagination: false,
     columns: [
       { key: 'member_name', label: 'Member Name', width: 150, maxChars: 28, font: 'F2' },
